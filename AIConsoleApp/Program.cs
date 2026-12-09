@@ -82,7 +82,7 @@ namespace AIConsoleApp
                    searchCourseMaterials,
                ],
 
-            };
+            }; 
             //加载MCP Server工具和Http工具，其实是同一个工具，只是加载方式不同
             //foreach (var item in mcpTools)
             //{
