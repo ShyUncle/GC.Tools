@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text;
 using Microsoft.Win32;
 
 namespace DynamicWallpaper.Wallpaper;
@@ -14,8 +15,25 @@ namespace DynamicWallpaper.Wallpaper;
 internal static class NativeWallpaper
 {
     private const uint SPI_SETDESKWALLPAPER = 0x0014;
+    private const uint SPI_GETDESKWALLPAPER = 0x0073;
     private const uint SPIF_UPDATEINIFILE = 0x0001;
     private const uint SPIF_SENDCHANGE = 0x0002;
+
+    /// <summary>读取当前系统桌面壁纸路径（用于临时预览结束后恢复原壁纸）。</summary>
+    public static string GetImageWallpaper()
+    {
+        try
+        {
+            var sb = new StringBuilder(1024);
+            return SystemParametersInfoGet(SPI_GETDESKWALLPAPER, (uint)sb.Capacity, sb, 0)
+                ? sb.ToString()
+                : string.Empty;
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
 
     /// <summary>把图片设为系统桌面壁纸（填充模式，立即生效）。</summary>
     public static bool SetImageWallpaper(string imagePath)
@@ -41,4 +59,8 @@ internal static class NativeWallpaper
     [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
     private static extern bool SystemParametersInfo(uint uiAction, uint uiParam,
         string? pvParam, uint fWinIni);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "SystemParametersInfoW")]
+    private static extern bool SystemParametersInfoGet(uint uiAction, uint uiParam,
+        StringBuilder pvParam, uint fWinIni);
 }

@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using DynamicWallpaper.Config;
 using DynamicWallpaper.Logging;
 using DynamicWallpaper.Models;
@@ -15,19 +16,32 @@ namespace DynamicWallpaper;
 /// <summary>
 /// 壁纸预览窗口：图片显示大图；视频使用 WebView2（Chromium）播放——
 /// 与壁纸播放同一引擎，解码能力一致，保证「能预览的必然能设为壁纸播放」。
-/// 窗口内提供「设为壁纸」操作（通过 ApplyRequested 交回主窗口执行转正与应用）。
+/// 窗口内提供「设为壁纸」操作（通过 ApplyRequested 事件交回主窗口执行转正与应用）。
+/// 采用非模态显示：桌面预览时可自由隐藏/恢复本窗口，避免 ShowDialog 模态窗在「显示桌面」时
+/// 无法最小化、滞留在桌面遮挡壁纸的问题。
 /// </summary>
 public partial class PreviewWindow : Window
 {
     public WallpaperItem Item { get; }
 
-    /// <summary>用户在预览中点击了「设为壁纸」。</summary>
-    public bool ApplyRequested { get; private set; }
+    /// <summary>用户在预览中点击了「设为壁纸」，参数为当前壁纸项。</summary>
+    public event Action<WallpaperItem>? ApplyRequested;
 
-    public PreviewWindow(WallpaperItem item, Func<WallpaperItem, Task<bool>>? downloadAsync = null)
+    private readonly WallpaperManager? _manager;
+    private DispatcherTimer? _previewTimer;
+    private DesktopPreviewOverlay? _desktopOverlay;
+    private int _previewSecondsLeft;
+    private bool _desktopPreviewActive;
+    private bool _previewClosing;
+    private List<IntPtr> _minimizedWindows = new();
+    private const int PreviewSeconds = 10;
+
+    public PreviewWindow(WallpaperItem item, Func<WallpaperItem, Task<bool>>? downloadAsync = null,
+        WallpaperManager? manager = null)
     {
         InitializeComponent();
         Item = item ?? throw new ArgumentNullException(nameof(item));
+        _manager = manager;
 
         TitleText.Text = Item.Title is { Length: > 0 } title
             ? title
@@ -43,6 +57,7 @@ public partial class PreviewWindow : Window
             (string.IsNullOrEmpty(Item.Path) || !File.Exists(Item.Path)))
         {
             ApplyBtn.IsEnabled = false;
+            TryRunBtn.IsEnabled = false;
             LoadingOverlay.Visibility = Visibility.Visible;
             _ = PrepareContentAsync(downloadAsync);
         }
@@ -95,6 +110,7 @@ public partial class PreviewWindow : Window
 
         LoadingOverlay.Visibility = Visibility.Collapsed;
         ApplyBtn.IsEnabled = true;
+        TryRunBtn.IsEnabled = true;
         LoadContent();
     }
 
@@ -125,10 +141,11 @@ public partial class PreviewWindow : Window
     {
         try
         {
-            // 与壁纸窗口共用同一 UserDataFolder（共享浏览器进程，启动更快）
+            // 使用「独立」UserDataFolder：壁纸窗口的 WebView2 已占用 WebView2 目录，
+            // 两个独立环境争用同一目录会导致壁纸窗口初始化失败（视频黑屏）。
             PreviewVideoView.CreationProperties = new CoreWebView2CreationProperties
             {
-                UserDataFolder = Path.Combine(ConfigService.GetAppDataFolder(), "WebView2")
+                UserDataFolder = Path.Combine(ConfigService.GetAppDataFolder(), "WebView2Preview")
             };
             await PreviewVideoView.EnsureCoreWebView2Async();
 
@@ -215,18 +232,186 @@ public partial class PreviewWindow : Window
 
     private void OnApply(object sender, RoutedEventArgs e)
     {
-        ApplyRequested = true;
+        ApplyRequested?.Invoke(Item);
         Close();
+    }
+    // ---------- 桌面 10 秒预览（OnTryRun） ----------
+
+    /// <summary>
+    /// 「预览」按钮：临时把当前图片/视频应用到桌面并最小化本程序窗口以展示桌面，
+    /// 桌面浮窗显示 10 秒倒计时；到时或点击「结束预览」后立即还原原壁纸并回到本预览窗。
+    /// 全程不改记忆壁纸、不写配置。
+    /// </summary>
+    private void OnTryRun(object sender, RoutedEventArgs e)
+    {
+        if (_manager == null || _desktopPreviewActive)
+            return;
+
+        // 在线内容未就绪时不允许预览（文件必须已下载到本地）。
+        if (string.IsNullOrWhiteSpace(Item.Path) || !File.Exists(Item.Path))
+        {
+            MessageBox.Show(this, "内容尚未下载完成，请稍后再预览。", "桌面预览",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        try
+        {
+            // 1) 临时应用壁纸（保存原状态，不写配置，不动 _current）。
+            _manager.BeginPreview(Item);
+            _desktopPreviewActive = true;
+
+            // 诊断：确认壁纸是否真正应用到桌面。
+            ErrorLogger.Log($"桌面预览启动：类型={Item.Type} 路径={Item.Path} "
+                + $"壁纸窗句柄={_manager.WallpaperWindowHandle} 挂载状态={_manager.AttachStatus}");
+
+            // 2) 显示桌面：隐藏本程序窗口 + 收起其它遮挡窗口，露出壁纸。
+            ShowDesktop();
+
+            // 3) 视频壁纸：确保宿主窗口在桌面最前（收起其它窗口后重新钉回 z 序）。
+            if (Item.Type == Models.WallpaperType.Video)
+                _manager.EnsurePreviewVideoVisible();
+
+            _desktopOverlay = new DesktopPreviewOverlay(EndTryRun);
+            _desktopOverlay.Closed += (_, _) => _desktopOverlay = null;
+            _desktopOverlay.Show();
+
+            // 4) 启动 10 秒倒计时（UI 线程 DispatcherTimer，倒计时结束回到主线程还原）。
+            _previewSecondsLeft = PreviewSeconds;
+            _desktopOverlay.SetCountdown(_previewSecondsLeft);
+            _previewTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            _previewTimer.Tick += OnPreviewTick;
+            _previewTimer.Start();
+
+            TryRunBtn.IsEnabled = false;
+        }
+        catch (Exception ex)
+        {
+            ErrorLogger.Log(ex, "桌面预览启动");
+            EndTryRun(); // 出错立即还原，避免停留在预览态
+            MessageBox.Show(this, "无法进入桌面预览：" + ex.Message, "桌面预览",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private void OnPreviewTick(object? sender, EventArgs e)
+    {
+        _previewSecondsLeft--;
+        if (_previewSecondsLeft <= 0)
+        {
+            EndTryRun();
+            return;
+        }
+        _desktopOverlay?.SetCountdown(_previewSecondsLeft);
+    }
+
+    /// <summary>结束桌面预览：停表、关浮窗、还原壁纸、恢复程序窗口。可重复调用（幂等）。</summary>
+    private void EndTryRun()
+    {
+        if (!_desktopPreviewActive)
+            return;
+        if (_previewClosing)
+            return;
+        _previewClosing = true;
+
+        try
+        {
+            _previewTimer?.Stop();
+            _previewTimer = null;
+
+            var overlay = _desktopOverlay;
+            _desktopOverlay = null;
+            if (overlay != null && overlay.IsLoaded)
+                overlay.Close();
+
+            _manager?.EndPreview();
+            RestoreFromDesktop();
+        }
+        catch (Exception ex)
+        {
+            ErrorLogger.Log(ex, "桌面预览结束");
+        }
+        finally
+        {
+            _desktopPreviewActive = false;
+            _previewClosing = false;
+            TryRunBtn.IsEnabled = true;
+        }
+    }
+
+    /// <summary>
+    /// 露出桌面：① 收起其它遮挡窗口（用 Win32 精确最小化，排除壁纸窗与本程序窗口）；
+    /// ② 隐藏本程序主窗与预览窗。刻意不用 Shell.MinimizeAll——它是全局 toggle，
+    /// 会连壁纸窗口一起收起、且 UndoMinimizeAll 恢复不稳定。
+    /// </summary>
+    private void ShowDesktop()
+    {
+        // 1) 收起其它遮挡窗口。排除：壁纸窗口（否则视频壁纸会一起被最小化）、
+        //    本程序主窗/预览窗（随后由 Hide 处理）、托盘消息窗口（无标题，天然被跳过）。
+        var exclude = new List<IntPtr>();
+        exclude.Add(new System.Windows.Interop.WindowInteropHelper(this).Handle);
+        if (Owner != null)
+            exclude.Add(new System.Windows.Interop.WindowInteropHelper(Owner).Handle);
+        var wallpaperHandle = _manager?.WallpaperWindowHandle ?? IntPtr.Zero;
+        if (wallpaperHandle != IntPtr.Zero)
+            exclude.Add(wallpaperHandle);
+        _minimizedWindows = DesktopWindowController.MinimizeOthers(exclude);
+
+        // 2) 隐藏本程序窗口。
+        if (Owner != null && Owner.IsVisible)
+            Owner.Hide();
+        if (IsVisible)
+            Hide();
+    }
+
+    /// <summary>从桌面还原：恢复其它窗口与本程序窗口，并把预览窗带回前台。</summary>
+    private void RestoreFromDesktop()
+    {
+        // 1) 恢复被收起的其它窗口（精确还原到最小化前的状态）。
+        if (_minimizedWindows.Count > 0)
+        {
+            DesktopWindowController.Restore(_minimizedWindows);
+            _minimizedWindows.Clear();
+        }
+
+        // 2) 恢复主窗：用 MainWindow 专用方法，先脱离 Minimized 再 Show，
+        //    避免 Show 触发 OnStateChanged 时又把它 Hide 回托盘。
+        if (Owner is MainWindow main)
+            main.RestoreFromDesktopPreview();
+        else if (Owner != null)
+        {
+            if (Owner.WindowState == WindowState.Minimized)
+                Owner.WindowState = WindowState.Normal;
+            if (!Owner.IsVisible)
+                Owner.Show();
+        }
+
+        // 3) 恢复预览窗并带回前台。
+        if (!IsVisible)
+            Show();
+        if (WindowState == WindowState.Minimized)
+            WindowState = WindowState.Normal;
+        Activate();
     }
 
     protected override void OnPreviewKeyDown(KeyEventArgs e)
     {
         if (e.Key == Key.Escape)
         {
-            Close();
+            if (_desktopPreviewActive)
+                EndTryRun();       // 预览中按 Esc 先结束桌面预览
+            else
+                Close();
             e.Handled = true;
         }
 
         base.OnPreviewKeyDown(e);
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        // 预览窗被关闭时若仍处在桌面预览态，确保还原壁纸与窗口，避免残留。
+        EndTryRun();
+        base.OnClosed(e);
     }
 }

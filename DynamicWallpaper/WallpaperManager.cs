@@ -1,5 +1,6 @@
 ﻿using System.IO;
 using System.Linq;
+using System.Windows;
 using System.Windows.Threading;
 using DynamicWallpaper.Config;
 using DynamicWallpaper.Library;
@@ -18,9 +19,19 @@ public class WallpaperManager : IDisposable
     private Timer? _rotationTimer;
     private WallpaperItem? _current;
     private bool _windowShown;
+    private PreviewBackup? _previewBackup;
+
+    /// <summary>临时预览时保存的桌面视觉状态（不触碰 _current 与持久化配置）。</summary>
+    private sealed record PreviewBackup(string NativeWallpaper, WallpaperItem? CurrentItem, bool WasRotating);
+
+    /// <summary>是否正在进行「桌面 10 秒预览」。</summary>
+    public bool IsPreviewing => _previewBackup != null;
 
     /// <summary>壁纸窗口的桌面挂载诊断信息。</summary>
     public string AttachStatus => _wallpaperForm.AttachStatus;
+
+    /// <summary>壁纸窗口原生句柄（显示桌面时排除它，避免被误最小化）。</summary>
+    public IntPtr WallpaperWindowHandle => _wallpaperForm.Handle;
 
     /// <summary>当前使用中的壁纸（启动恢复/手动应用/轮换后更新）。</summary>
     public WallpaperItem? CurrentItem => _current;
@@ -95,6 +106,16 @@ public class WallpaperManager : IDisposable
 
         _current = item;
 
+        ApplyVisual(item);
+
+        // 记忆当前壁纸，供下次启动自动恢复。
+        _config.LastWallpaperPath = item.Path;
+        ConfigService.Save(_config);
+    }
+
+    /// <summary>仅把壁纸显示到桌面，不改 _current / 配置（临时预览与恢复共用）。</summary>
+    private void ApplyVisual(WallpaperItem item)
+    {
         if (item.Type == WallpaperType.Video)
         {
             EnsureWindowShown();
@@ -109,10 +130,86 @@ public class WallpaperManager : IDisposable
             else
                 _wallpaperForm.AttachStatus = "图片壁纸：系统 API 设置失败";
         }
+    }
 
-        // 记忆当前壁纸，供下次启动自动恢复。
-        _config.LastWallpaperPath = item.Path;
-        ConfigService.Save(_config);
+    /// <summary>
+    /// 开始「桌面 10 秒预览」：临时把指定壁纸应用到桌面，不改记忆壁纸、不写配置、不动 _current。
+    /// 预览期间保留原壁纸状态，结束时由 EndPreview 精确还原。
+    /// </summary>
+    public void BeginPreview(WallpaperItem item)
+    {
+        if (item == null || string.IsNullOrWhiteSpace(item.Path) || !File.Exists(item.Path))
+            return;
+
+        // 已在预览中则先还原，避免状态叠加。
+        if (_previewBackup != null)
+            EndPreview();
+
+        _previewBackup = new PreviewBackup(
+            NativeWallpaper.GetImageWallpaper(),
+            _current,
+            IsRotating);
+
+        // 预览期间暂停自动轮换，避免倒计时内壁纸被轮换覆盖；结束预览后恢复原轮换状态。
+        StopRotation();
+
+        ApplyVisual(item);
+    }
+
+    /// <summary>
+    /// 视频壁纸专用：预览期间若壁纸窗口曾被最小化/隐藏（显示桌面时可能发生），强制把它带回桌面最前。
+    /// 仅在当前预览项确为视频时调用。
+    /// </summary>
+    public void EnsurePreviewVideoVisible()
+    {
+        if (_wallpaperForm == null)
+            return;
+        try
+        {
+            // 首次设视频壁纸时挂载可能尚未完成，先确保挂载被触发/重试。
+            _wallpaperForm.AttachToDesktop();
+            // 即使已挂载（_attached=true）也强制 ShowWindow + 重排 z 序，
+            // 否则 AttachToDesktop 的 _attached 守卫会直接返回，无法恢复被最小化的窗口。
+            _wallpaperForm.ForceShowOnDesktop();
+            DynamicWallpaper.Logging.ErrorLogger.Log("EnsurePreviewVideoVisible："
+                + $"句柄={_wallpaperForm.Handle} 挂载={_wallpaperForm.AttachStatus} "
+                + $"可见={_wallpaperForm.IsVisible} 状态={_wallpaperForm.WindowState}");
+        }
+        catch (Exception ex)
+        {
+            DynamicWallpaper.Logging.ErrorLogger.Log(ex, "EnsurePreviewVideoVisible");
+        }
+    }
+
+    /// <summary>结束临时预览，还原到预览前的壁纸与轮换状态。</summary>
+    public void EndPreview()
+    {
+        var backup = _previewBackup;
+        if (backup == null)
+            return;
+        _previewBackup = null;
+
+        if (backup.CurrentItem == null)
+        {
+            // 预览前没有壁纸：撤掉壁纸窗口，恢复系统原生壁纸。
+            if (_windowShown)
+            {
+                _wallpaperForm.DetachFromDesktop();
+                if (_wallpaperForm.IsVisible)
+                    _wallpaperForm.Hide();
+                _windowShown = false;
+            }
+            if (!string.IsNullOrWhiteSpace(backup.NativeWallpaper))
+                NativeWallpaper.SetImageWallpaper(backup.NativeWallpaper);
+        }
+        else
+        {
+            // 预览前有壁纸（图片或视频），重新应用它（不改 _current 因为从未变过，也不写配置）。
+            ApplyVisual(backup.CurrentItem);
+        }
+
+        if (backup.WasRotating)
+            StartRotation();
     }
 
     /// <summary>确保壁纸窗口已显示并嵌入桌面；图片壁纸不需要窗口。</summary>

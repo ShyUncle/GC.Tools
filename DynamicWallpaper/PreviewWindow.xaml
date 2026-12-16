@@ -117,9 +117,9 @@
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
                 <Button x:Name="ApplyBtn" Style="{StaticResource DarkPrimaryBtn}"
                         Content="设为壁纸" Click="OnApply"/>
-                <TextBlock Text="设为壁纸后将保存到正式图库"
-                           Foreground="#8B94A3" FontSize="11.5"
-                           VerticalAlignment="Center" Margin="14,0,0,0"/>
+                <Button x:Name="TryRunBtn" Style="{StaticResource DarkPrimaryBtn}" Margin="16,0,0,0"
+           Content="预览" Click="OnTryRun"/>
+               
             </StackPanel>
         </Border>
     </Grid>

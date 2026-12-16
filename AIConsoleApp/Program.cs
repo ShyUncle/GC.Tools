@@ -82,7 +82,7 @@ namespace AIConsoleApp
                    searchCourseMaterials,
                ],
 
-            }; 
+            };
             //加载MCP Server工具和Http工具，其实是同一个工具，只是加载方式不同
             //foreach (var item in mcpTools)
             //{
@@ -144,8 +144,9 @@ namespace AIConsoleApp
             {
                 Console.Write("请输入：");
                 var userInput = Console.ReadLine();
-                messages.Add(new ChatMessage(ChatRole.User, userInput));
-              //  messages.Add(new ChatMessage(ChatRole.User,new List<AIContent> { new UriContent(new Uri("https://img.kjjl100.com/Question/2023/6/21/20236211433326792827513.jpg")) }));
+                // messages.Add(new ChatMessage(ChatRole.User, userInput));
+                messages.Add(new ChatMessage(ChatRole.User, [new TextContent(userInput)]));
+                //  messages.Add(new ChatMessage(ChatRole.User,new List<AIContent> { new UriContent(new Uri("https://img.kjjl100.com/Question/2023/6/21/20236211433326792827513.jpg")) }));
                 var res = await client.GetResponseAsync(messages, options);
                 messages.AddMessages(res);
                 foreach (var content in res.Messages.FirstOrDefault().Contents)

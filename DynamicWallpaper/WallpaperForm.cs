@@ -246,9 +246,9 @@ public partial class WallpaperForm : Window
                 NavigateTo(pending);
             }
         }
-        catch
+        catch (Exception ex)
         {
-            
+            DynamicWallpaper.Logging.ErrorLogger.Log(ex, "壁纸窗口 WebView2 初始化");
             AttachStatus = "WebView2 初始化失败：请确认系统已安装 Microsoft WebView2 运行时";
         }
     }
@@ -347,6 +347,37 @@ public partial class WallpaperForm : Window
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// 强制把已挂载的壁纸窗口重新显示并钉回桌面最前。
+    /// 与 AttachToDesktop 不同：即使 _attached 为 true 也执行 ShowWindow + 重排 z 序，
+    /// 用于窗口曾被最小化/隐藏（如「显示桌面」）后的恢复。
+    /// </summary>
+    public void ForceShowOnDesktop()
+    {
+        if (_hwnd == IntPtr.Zero || !IsWindow(_hwnd))
+        {
+            if (!IsVisible)
+                Show();
+            return;
+        }
+
+        _suppressRestore = true;
+        try
+        {
+            ShowWindow(_hwnd, SW_RESTORE);
+            ShowWindow(_hwnd, SW_SHOW);
+            if (_attached && _wallpaperWorkerW != IntPtr.Zero && IsWindow(_wallpaperWorkerW))
+            {
+                SetWindowPos(_hwnd, _zOrderAfter, 0, 0, 0, 0,
+                    SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+            }
+        }
+        finally
+        {
+            _suppressRestore = false;
+        }
     }
 
     private void OnAttachTimerTick(object? sender, EventArgs e)
@@ -454,6 +485,9 @@ public partial class WallpaperForm : Window
     }
 
     public string AttachStatus { get; set; } = "尚未挂载";
+
+    /// <summary>原生窗口句柄（供显示桌面时排除本窗口，避免壁纸窗口被误最小化）。</summary>
+    public IntPtr Handle => _hwnd;
 
     public void DetachFromDesktop()
     {

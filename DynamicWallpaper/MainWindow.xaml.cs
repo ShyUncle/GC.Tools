@@ -44,6 +44,7 @@ public partial class MainWindow : Window
     private bool _onlineFailed;
     private bool _isExiting;
     private bool _hasShownTrayHint;
+    private PreviewWindow? _previewWindow;
 
     // 动态/静态页各自的浏览分类（分页滚动加载，缓存互相独立）
     private string _dynamicCategory = Online.OnlineWallpaperService.Categories[0].Name;
@@ -530,19 +531,35 @@ public partial class MainWindow : Window
     /// </summary>
     private void OpenPreview(WallpaperItem item)
     {
+        // 已有预览窗在前台则直接激活，避免重复弹出多个窗口。
+        if (_previewWindow != null)
+        {
+            _previewWindow.Activate();
+            return;
+        }
+
         try
         {
-            var preview = new PreviewWindow(item, _online.EnsureDownloadedAsync) { Owner = this };
-            preview.ShowDialog();
+            // 非模态显示：桌面预览时需要隐藏/恢复窗口，模态 ShowDialog 会滞留桌面。
+            var preview = new PreviewWindow(item, _online.EnsureDownloadedAsync, _manager)
+            {
+                Owner = this
+            };
+            _previewWindow = preview;
 
-            // 下载结果已在服务内持久化到分页缓存，这里同步一次库内收藏状态
-            MergeOnline();
+            preview.ApplyRequested += p => _ = ApplyItemAsync(p);
+            preview.Closed += (_, _) =>
+            {
+                _previewWindow = null;
+                // 下载结果已在服务内持久化到分页缓存，这里同步一次库内收藏状态
+                MergeOnline();
+            };
 
-            if (preview.ApplyRequested)
-                _ = ApplyItemAsync(item);
+            preview.Show();
         }
         catch (Exception ex)
         {
+            _previewWindow = null;
             ShowToast("打开预览失败：" + ex.Message, "\uE783");
         }
     }
@@ -987,6 +1004,20 @@ public partial class MainWindow : Window
     {
         Show();
         WindowState = WindowState.Normal;
+        Activate();
+    }
+
+    /// <summary>
+    /// 从桌面预览返回时恢复主窗。关键：先把 WindowState 脱离 Minimized 再 Show——
+    /// 否则 Show 触发 OnStateChanged 时若仍是 Minimized 且开启「最小化到托盘」，
+    /// 会被立刻重新 Hide 回托盘，表现为「主程序最小化到托盘后没恢复」。
+    /// </summary>
+    public void RestoreFromDesktopPreview()
+    {
+        if (WindowState == WindowState.Minimized)
+            WindowState = WindowState.Normal;
+        if (!IsVisible)
+            Show();
         Activate();
     }
 

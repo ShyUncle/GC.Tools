@@ -23,11 +23,11 @@ namespace SimdPaddleOCRTest
 
             PaddleOcrResult result = ocr.Run(MemoryMarshal.AsBytes(memory.Span), image.Width, image.Height,
                 format: ImagePixelFormat.Rgba32);
-            foreach (var item in result.Lines)
-            {
-                Console.WriteLine(item.Text);
-                Console.WriteLine(string.Join(", ", item.Box.X1, item.Box.Y1, item.Box.X2, item.Box.Y2, item.Box.X3, item.Box.Y3, item.Box.X4, item.Box.Y4));
-            }
+            //foreach (var item in result.Lines)
+            //{
+            //    Console.WriteLine(item.Text);
+            //    Console.WriteLine(string.Join(", ", item.Box.X1, item.Box.Y1, item.Box.X2, item.Box.Y2, item.Box.X3, item.Box.Y3, item.Box.X4, item.Box.Y4));
+            //}
             Console.WriteLine(result.Text);
 
             // 必须 Clone Default：直接改 Configuration.Default 会丢掉 PNG/JPEG 解码器。
