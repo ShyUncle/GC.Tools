@@ -161,7 +161,9 @@ public class WallpaperItemViewModel : INotifyPropertyChanged
             var bitmap = new BitmapImage();
             bitmap.BeginInit();
             bitmap.CacheOption = BitmapCacheOption.OnLoad;
-            bitmap.DecodePixelWidth = 320;
+            // 卡片实际宽 266px（ItemSize=266,194），按 200px 解码已足够清晰，
+            // 但每像素内存仅为 320px 的 ~39%，是主进程常驻位图内存的大头优化。
+            bitmap.DecodePixelWidth = 200;
             bitmap.UriSource = new Uri(path);
             bitmap.EndInit();
             bitmap.Freeze(); // 跨 UI 线程安全访问

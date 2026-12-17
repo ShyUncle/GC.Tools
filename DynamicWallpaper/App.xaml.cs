@@ -25,6 +25,13 @@ public partial class App : Application
             return;
         }
 
+        // WebView2（视频壁纸/预览共用 Chromium）内存优化：在任何 WebView2 环境创建前
+        // 注入进程级启动参数，关闭与壁纸播放无关的后台功能，减少常驻子进程与内存。
+        // 只影响后台服务，不触碰视频解码/合成路径，因此不影响壁纸与预览显示。
+        // 注意：壁纸窗与预览窗是两个独立 UDF 环境，两者读取同一进程环境变量，
+        // 参数一致，不会触发「共享浏览器进程选项不匹配」错误。
+        ConfigureWebView2Memory();
+
         base.OnStartup(e);
 
         // 全局异常兜底：提醒用户 + 写入日志文件，尽量避免程序直接崩溃。
@@ -46,6 +53,31 @@ public partial class App : Application
                 "动态壁纸", MessageBoxButton.OK, MessageBoxImage.Error);
             Shutdown();
         }
+    }
+
+    /// <summary>
+    /// 注入 WebView2 的内存友好启动参数（官方环境变量，进程级、对所有 WebView2 环境生效）。
+    /// 关闭组件更新检查/后台网络/扩展/同步/翻译/媒体路由等壁纸场景用不到的功能，
+    /// 可减少 Chromium 常驻子进程数量与内存；不涉及视频解码与 DirectComposition 合成。
+    /// 若外部已设置同名变量则保留用户值，不覆盖。
+    /// </summary>
+    private static void ConfigureWebView2Memory()
+    {
+        const string name = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
+        if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(name)))
+            return;
+
+        const string args =
+            "--disable-background-networking " +          // 组件更新/变体/度量等后台网络
+            "--disable-component-update " +
+            "--disable-extensions " +
+            "--disable-sync " +
+            "--disable-default-apps " +
+            "--no-first-run " +
+            "--disable-features=Translate,MediaRouter,DialMediaRouteProvider,OptimizationHints,InterestFeedContentSuggestions " +
+            "--disable-domain-reliability " +
+            "--metrics-recording-only";
+        Environment.SetEnvironmentVariable(name, args, EnvironmentVariableTarget.Process);
     }
 
     /// <summary>UI 线程异常：记录日志并提示；标记已处理让程序继续运行（不崩溃）。</summary>
