@@ -355,7 +355,7 @@ public partial class PreviewWindow : Window
         var wallpaperHandle = _manager?.WallpaperWindowHandle ?? IntPtr.Zero;
         if (wallpaperHandle != IntPtr.Zero)
             exclude.Add(wallpaperHandle);
-        _minimizedWindows = DesktopWindowController.MinimizeOthers(exclude);
+        DesktopWindowController.MinimizeOthers(exclude);
 
         // 2) 隐藏本程序窗口。
         if (Owner != null && Owner.IsVisible)
@@ -368,11 +368,11 @@ public partial class PreviewWindow : Window
     private void RestoreFromDesktop()
     {
         // 1) 恢复被收起的其它窗口（精确还原到最小化前的状态）。
-        if (_minimizedWindows.Count > 0)
-        {
-            DesktopWindowController.Restore(_minimizedWindows);
-            _minimizedWindows.Clear();
-        }
+        //if (_minimizedWindows.Count > 0)
+        //{
+        //    DesktopWindowController.Restore(_minimizedWindows);
+        //    _minimizedWindows.Clear();
+        //}
 
         // 2) 恢复主窗：用 MainWindow 专用方法，先脱离 Minimized 再 Show，
         //    避免 Show 触发 OnStateChanged 时又把它 Hide 回托盘。
