@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using DynamicWallpaper.Config;
@@ -13,6 +14,9 @@ namespace DynamicWallpaper;
 public class WallpaperItemViewModel : INotifyPropertyChanged
 {
     private readonly WallpaperLibrary _library;
+    // 卡片被移出列表（切换分类/刷新）后取消其未完成的缩略图任务，
+    // 避免后台下载/解码完成后回写已脱离界面的 VM，浪费资源。
+    private readonly CancellationTokenSource _loadCts = new();
     private bool _isSelected;
     private bool _isFavorite;
     private ImageSource? _thumbnail;
@@ -27,12 +31,19 @@ public class WallpaperItemViewModel : INotifyPropertyChanged
         // 注意：BitmapImage 用 UriSource 在后台线程(MTA)解码会得到空白图，必须在 UI 线程 DecodeFile。
         if (item.IsOnline && !string.IsNullOrWhiteSpace(item.ThumbnailUrl))
         {
-            _ = LoadRemoteThumbnailAsync(item.ThumbnailUrl);
+            _ = LoadRemoteThumbnailAsync(item.ThumbnailUrl, _loadCts.Token);
         }
         else
         {
-            _ = LoadLocalThumbnailAsync(config, item);
+            _ = LoadLocalThumbnailAsync(config, item, _loadCts.Token);
         }
+    }
+
+    /// <summary>卡片离开可视列表时调用：取消仍在进行的缩略图加载任务。</summary>
+    public void CancelThumbnailLoad()
+    {
+        if (!_loadCts.IsCancellationRequested)
+            _loadCts.Cancel();
     }
 
     public WallpaperItem Item { get; }
@@ -91,31 +102,37 @@ public class WallpaperItemViewModel : INotifyPropertyChanged
         Item.IsFavorite = IsFavorite; // 回写来源项（在线页缓存条目），刷新后星标状态保持
     }
 
-    /// <summary>后台下载远程缩略图（CDN 小图），回 UI 线程解码展示；失败时保持占位样式。</summary>
-    private async Task LoadRemoteThumbnailAsync(string url)
+    /// <summary>后台下载远程缩略图（CDN 小图），回 UI 线程解码展示；失败或已取消时保持占位样式。</summary>
+    private async Task LoadRemoteThumbnailAsync(string url, CancellationToken ct)
     {
+        if (ct.IsCancellationRequested)
+            return;
+
         var file = RemoteThumbCache.TryGet(url) ?? await RemoteThumbCache.EnsureAsync(url).ConfigureAwait(true);
-        if (file == null)
+        if (ct.IsCancellationRequested || file == null)
             return;
 
         // 下载在后台，解码回 UI 线程：BitmapImage 用 UriSource 在后台线程(MTA)解码会得到空白图。
         var bitmap = DecodeFile(file);
-        if (bitmap == null)
+        if (ct.IsCancellationRequested || bitmap == null)
             return;
 
         _thumbnail = bitmap;
         Raise(nameof(Thumbnail));
     }
 
-    /// <summary>本地壁纸缩略图：视频首帧提取放后台，回 UI 线程解码；失败时保持占位样式。</summary>
-    private async Task LoadLocalThumbnailAsync(AppConfig config, WallpaperItem item)
+    /// <summary>本地壁纸缩略图：视频首帧提取放后台，回 UI 线程解码；失败或已取消时保持占位样式。</summary>
+    private async Task LoadLocalThumbnailAsync(AppConfig config, WallpaperItem item, CancellationToken ct)
     {
+        if (ct.IsCancellationRequested)
+            return;
+
         var file = await Task.Run(() => GetLocalThumbnailFile(config, item)).ConfigureAwait(true);
-        if (string.IsNullOrEmpty(file) || !File.Exists(file))
+        if (ct.IsCancellationRequested || string.IsNullOrEmpty(file) || !File.Exists(file))
             return;
 
         var bitmap = DecodeFile(file);
-        if (bitmap == null)
+        if (ct.IsCancellationRequested || bitmap == null)
             return;
 
         _thumbnail = bitmap;

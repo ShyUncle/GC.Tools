@@ -169,9 +169,10 @@ namespace DynamicWallpaper.Library;
                     return;
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // 列表损坏时按空处理，走迁移逻辑重建
+                // 列表损坏时按空处理，走迁移逻辑重建；记录日志便于定位 JSON 损坏原因
+                DynamicWallpaper.Logging.ErrorLogger.Log(ex, "读取 uploads.json 失败");
             }
         }
 
@@ -242,12 +243,12 @@ namespace DynamicWallpaper.Library;
     {
         try
         {
-            File.WriteAllText(UploadsFile,
-                JsonSerializer.Serialize(_uploads, new JsonSerializerOptions { WriteIndented = true }));
+            var json = JsonSerializer.Serialize(_uploads, new JsonSerializerOptions { WriteIndented = true });
+            JsonFileStore.Schedule(UploadsFile, json);
         }
         catch
         {
-            // 保存失败不阻断程序运行
+            // 序列化失败不阻断程序运行
         }
     }
 
@@ -366,21 +367,6 @@ namespace DynamicWallpaper.Library;
         return _items.Select(x => x.Category).Distinct().Order().ToList();
     }
 
-    public WallpaperItem? GetNext(WallpaperItem? current)
-    {
-        if (_items.Count == 0)
-            return null;
-
-        if (current == null)
-            return _items[0];
-
-        var index = _items.FindIndex(x => string.Equals(x.Path, current.Path, StringComparison.OrdinalIgnoreCase));
-        if (index < 0)
-            return _items[0];
-
-        return _items[(index + 1) % _items.Count];
-    }
-
     private void EnsureLibraryFolder()
     {
         Directory.CreateDirectory(LibraryFolder);
@@ -406,9 +392,10 @@ namespace DynamicWallpaper.Library;
                     _metadata[entry.Path] = (entry.Favorite, entry.Category ?? "默认");
             }
         }
-        catch
+        catch (Exception ex)
         {
-            // 元数据损坏时按空处理，不影响壁纸库本身
+            // 元数据损坏时按空处理，不影响壁纸库本身；记录日志便于排查收藏丢失问题
+            DynamicWallpaper.Logging.ErrorLogger.Log(ex, "读取 metadata.json 失败");
         }
     }
 
@@ -420,12 +407,12 @@ namespace DynamicWallpaper.Library;
             var entries = _metadata.Select(kv => new MetadataEntry(
                 kv.Key, kv.Value.Favorite, kv.Value.Category)).ToList();
 
-            File.WriteAllText(MetadataFile,
-                JsonSerializer.Serialize(entries, new JsonSerializerOptions { WriteIndented = true }));
+            var json = JsonSerializer.Serialize(entries, new JsonSerializerOptions { WriteIndented = true });
+            JsonFileStore.Schedule(MetadataFile, json);
         }
         catch
         {
-            // 保存失败不阻断程序运行
+            // 序列化失败不阻断程序运行
         }
     }
 

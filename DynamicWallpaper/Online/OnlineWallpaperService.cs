@@ -116,9 +116,12 @@ public class OnlineWallpaperService
     public void ResetPexels()
     {
         _pages.Clear();
+        var file = Path.Combine(CacheFolder, PagesFileName);
+        // 先丢弃待写内容，避免旧的 pages.json 在删除后又被节流任务写回。
+        JsonFileStore.Cancel(file);
         try
         {
-            File.Delete(Path.Combine(CacheFolder, PagesFileName));
+            File.Delete(file);
         }
         catch
         {
@@ -552,9 +555,10 @@ public class OnlineWallpaperService
                 _pages[entry.Key] = entry;
             }
         }
-        catch
+        catch (Exception ex)
         {
-            // 缓存损坏时按无缓存处理
+            // 缓存损坏时按无缓存处理；记录日志便于定位分页缓存问题
+            DynamicWallpaper.Logging.ErrorLogger.Log(ex, "读取 pages.json 失败");
         }
     }
 
@@ -566,12 +570,13 @@ public class OnlineWallpaperService
             {
                 Entries = _pages.Values.ToList()
             };
-            File.WriteAllText(Path.Combine(CacheFolder, PagesFileName),
-                JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true }));
+            var json = JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true });
+            // 分页清单可能上千条、体积较大，走原子 + 后台节流写入，避免阻塞 UI 线程。
+            JsonFileStore.Schedule(Path.Combine(CacheFolder, PagesFileName), json);
         }
         catch
         {
-            // 保存失败不阻断程序运行（最多重新请求一次）
+            // 序列化失败不阻断程序运行（最多重新请求一次）
         }
     }
 
@@ -633,26 +638,44 @@ public class OnlineWallpaperService
         }
     }
 
+    // 缓存统计结果：设置页每次进入都要显示，文件多时重复扫描目录会拖慢切换，
+    // 因此缓存结果，仅在下载/清理导致文件数变化后失效重算。
+    private string? _cacheSizeText;
+    private readonly object _cacheSizeLock = new();
+
     /// <summary>缓存占用描述（用于设置页显示），如「5 个文件，共 23.4 MB」。</summary>
     public string GetCacheSizeText()
     {
-        long total = 0;
-        var count = 0;
-
-        foreach (var file in EnumerateCacheFiles())
+        lock (_cacheSizeLock)
         {
-            try
-            {
-                total += new FileInfo(file).Length;
-                count++;
-            }
-            catch
-            {
-                // 文件被占用时跳过统计
-            }
-        }
+            if (_cacheSizeText != null)
+                return _cacheSizeText;
 
-        return count == 0 ? "缓存为空" : $"{count} 个文件，共 {FormatBytes(total)}";
+            long total = 0;
+            var count = 0;
+            foreach (var file in EnumerateCacheFiles())
+            {
+                try
+                {
+                    total += new FileInfo(file).Length;
+                    count++;
+                }
+                catch
+                {
+                    // 文件被占用时跳过统计
+                }
+            }
+
+            _cacheSizeText = count == 0 ? "缓存为空" : $"{count} 个文件，共 {FormatBytes(total)}";
+            return _cacheSizeText;
+        }
+    }
+
+    /// <summary>缓存文件发生变化（下载完成/清理）后调用，使统计结果失效。</summary>
+    public void InvalidateCacheSize()
+    {
+        lock (_cacheSizeLock)
+            _cacheSizeText = null;
     }
 
     /// <summary>
@@ -693,6 +716,7 @@ public class OnlineWallpaperService
                 item.Path = string.Empty;
         }
         SavePages();
+        InvalidateCacheSize();
 
         return (count, freed);
     }
@@ -726,9 +750,10 @@ public class OnlineWallpaperService
                 foreach (var kv in map)
                     _promotedUrls[kv.Key] = kv.Value;
         }
-        catch
+        catch (Exception ex)
         {
             // 记录损坏时按空处理，最多多复制一份副本
+            DynamicWallpaper.Logging.ErrorLogger.Log(ex, "读取 promoted.json 失败");
         }
     }
 
@@ -736,12 +761,12 @@ public class OnlineWallpaperService
     {
         try
         {
-            File.WriteAllText(Path.Combine(CacheFolder, PromotedFileName),
-                JsonSerializer.Serialize(_promotedUrls));
+            var json = JsonSerializer.Serialize(_promotedUrls);
+            JsonFileStore.Schedule(Path.Combine(CacheFolder, PromotedFileName), json);
         }
         catch
         {
-            // 保存失败不阻断程序运行
+            // 序列化失败不阻断程序运行
         }
     }
 
@@ -832,6 +857,7 @@ public class OnlineWallpaperService
             if (File.Exists(file))
                 File.Delete(file);
             File.Move(part, file);
+            InvalidateCacheSize();
             return file;
         }
         catch

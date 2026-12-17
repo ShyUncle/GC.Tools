@@ -2,10 +2,12 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using DynamicWallpaper.Config;
@@ -41,7 +43,8 @@ public partial class MainWindow : Window
     private string _mineFilter = MineFavoriteFilter;
     private bool _uiReady;
     private bool _loadingOnline;
-    private bool _onlineFailed;
+    // 在线加载失败按「类型|分类」隔离：某一分类失败不应阻止其它分类加载。
+    private readonly HashSet<string> _onlineFailedKeys = new(StringComparer.OrdinalIgnoreCase);
     private bool _isExiting;
     private bool _hasShownTrayHint;
     private PreviewWindow? _previewWindow;
@@ -76,9 +79,10 @@ public partial class MainWindow : Window
 
         MergeOnline(); // 注册在线分页缓存（含收藏状态同步），替代单独的 _library.Load()
 
-        // 壁纸的启动恢复由 WallpaperManager.Show() 统一处理：
+        // 壁纸的启动恢复由 WallpaperManager.ShowAsync() 统一处理：
         // 有上次壁纸就自动恢复，没有则不接管桌面、保持系统原壁纸可见。
-        _manager.Show();
+        // 原生壁纸设置放后台线程，避免启动阶段阻塞 UI；异常在管理器内部有日志兜底。
+        _ = ShowStartupWallpaperAsync();
 
         _tray.Setup(
             OnShowMain,
@@ -96,7 +100,8 @@ public partial class MainWindow : Window
                 _manager.StartRotation();
                 ConfigService.Save(_config);
             },
-            OnExit);
+            OnExit,
+            () => _manager.IsRotating); // 托盘菜单按轮换状态动态启用/禁用暂停、恢复项
 
         _uiReady = true;
 
@@ -115,6 +120,19 @@ public partial class MainWindow : Window
 
         if (_config.AutoStartRotation)
             StartRotation();
+    }
+
+    /// <summary>启动壁纸恢复的异步包装：捕获并记录异常，避免 async void 无人观察。</summary>
+    private async Task ShowStartupWallpaperAsync()
+    {
+        try
+        {
+            await _manager.ShowAsync().ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            Logging.ErrorLogger.Log(ex, "启动壁纸恢复");
+        }
     }
 
     // ---------- 页面切换 ----------
@@ -180,6 +198,12 @@ public partial class MainWindow : Window
     private string CurrentOnlineCategory =>
         _page == PageKind.Dynamic ? _dynamicCategory : _staticCategory;
 
+    /// <summary>失败状态的稳定键：类型 + 分类，避免一个分类失败影响其它分类。</summary>
+    private static string OnlineKey(WallpaperType type, string category) => $"{type}|{category}";
+
+    private bool IsOnlineFailed(WallpaperType type, string category)
+        => _onlineFailedKeys.Contains(OnlineKey(type, category));
+
     /// <summary>确保当前分类已有内容：无缓存且未加载失败时拉取第 1 页（命中缓存则不联网）。</summary>
     private async Task EnsureOnlinePageAsync()
     {
@@ -206,13 +230,14 @@ public partial class MainWindow : Window
 
         var type = CurrentOnlineType;
         var category = CurrentOnlineCategory;
+        var key = OnlineKey(type, category);
 
-        if (_online.IsExhausted(type, category) || _onlineFailed)
+        if (_online.IsExhausted(type, category) || _onlineFailedKeys.Contains(key))
             return;
 
         var nextPage = _online.GetCachedPageCount(type, category) + 1;
         _loadingOnline = true;
-        _onlineFailed = false;
+        _onlineFailedKeys.Remove(key); // 本次重试该分类，清除其失败标记
         ShowToast($"正在加载「{category}」{(_page == PageKind.Dynamic ? "动态" : "静态")}壁纸（第 {nextPage} 页）…",
             "\uE823", autoHideMs: 0);
 
@@ -224,7 +249,7 @@ public partial class MainWindow : Window
         {
             // 分页获取失败不致命：记录日志、提示重试（点「刷新」或继续滚动不自动重试）
             Logging.ErrorLogger.Log(ex, "在线壁纸分页获取");
-            _onlineFailed = true;
+            _onlineFailedKeys.Add(key); // 仅标记当前分类失败，其它分类不受影响
             ShowToast("在线内容加载失败：" + ex.Message, "\uE783");
             return;
         }
@@ -354,6 +379,10 @@ public partial class MainWindow : Window
 
     private void RefreshCards()
     {
+        // 清空前取消所有旧卡片的缩略图加载任务，避免后台下载/解码完成后
+        // 回写已脱离界面的 VM（切换分类/刷新时尤其明显）。
+        foreach (var old in _items)
+            old.CancelThumbnailLoad();
         _items.Clear();
 
         var keyword = SearchBox.Text.Trim();
@@ -425,7 +454,7 @@ public partial class MainWindow : Window
 
         if (_loadingOnline)
             return $"正在加载「{CurrentOnlineCategory}」的{kind}壁纸…";
-        if (_onlineFailed)
+        if (IsOnlineFailed(CurrentOnlineType, CurrentOnlineCategory))
             return $"在线{kind}壁纸加载失败，请检查网络连接后点击「刷新」重试";
         if (_page is PageKind.Dynamic or PageKind.Static &&
             _online.IsExhausted(CurrentOnlineType, CurrentOnlineCategory))
@@ -474,7 +503,8 @@ public partial class MainWindow : Window
 
     private void OnRefresh(object sender, RoutedEventArgs e)
     {
-        _onlineFailed = false; // 手动刷新允许重试失败的分页
+        // 手动刷新只重试当前分类的失败分页，其它分类的失败标记保留。
+        _onlineFailedKeys.Remove(OnlineKey(CurrentOnlineType, CurrentOnlineCategory));
         MergeOnline();
         RefreshCategoryChips();
         RefreshCards();
@@ -601,20 +631,15 @@ public partial class MainWindow : Window
                 if (promoted == null)
                     throw new InvalidOperationException("文件保存到壁纸库失败（可能被其他程序占用）");
 
-                // 转正后重新加载壁纸库（转正副本只保存文件，不进「我的壁纸」列表，
-                // 该列表仅由用户手动导入构成），并把收藏状态同步过去（已在收藏中则不重复切换）
-                _library.Load();
-                var libItem = _library.Items.FirstOrDefault(x =>
-                    string.Equals(x.Path, promoted.Path, StringComparison.OrdinalIgnoreCase));
-                if (promoted.IsFavorite && libItem is { IsFavorite: false })
-                    _library.ToggleFavorite(WallpaperLibrary.KeyOf(item));
-
+                // 转正副本只保存文件、不进「我的壁纸」列表（该列表仅由手动导入构成）。
+                // 收藏状态已按来源 URL 存于 metadata.json，MergeOnline 内部单次 Load 即会
+                // 重建列表并由 SyncOnlineFavorites 同步星标，无需额外重复 _library.Load()。
                 MergeOnline();
                 target = promoted;
                 RefreshCards();
             }
 
-            _manager.Apply(target);
+            await _manager.ApplyAsync(target).ConfigureAwait(true);
 
             var name = target.Title is { Length: > 0 } t ? t : Path.GetFileName(target.Path);
             ShowToast($"设置成功：{name}", "\uE73E");
@@ -766,7 +791,7 @@ public partial class MainWindow : Window
         _config.PexelsApiKey = PexelsKeyBox.Text.Trim();
         ConfigService.Save(_config);
         _online.ResetPexels();
-        _onlineFailed = false;
+        _onlineFailedKeys.Clear(); // 全部分页缓存已重置，清除所有分类的失败标记
 
         MergeOnline();
         RefreshCards();
@@ -881,7 +906,7 @@ public partial class MainWindow : Window
         ConfigService.Save(_config);
 
         if (_config.AutoStartRotation)
-            _manager.StartRotation();
+            _manager.UpdateRotationInterval(); // 轮换中直接改间隔，不重建定时器
     }
 
     // ---------- 轮换范围选择 ----------
@@ -956,12 +981,16 @@ public partial class MainWindow : Window
         ChromeTopBorder.CornerRadius = maximized ? new CornerRadius(0) : new CornerRadius(12, 12, 0, 0);
     }
 
-    private void OnShowMain() => RestoreFromDesktopPreview();
+    // 托盘双击/菜单走专用入口：恢复 + 强制置前；
+    // 桌面预览结束走 RestoreFromDesktopPreview()，两者互不干扰。
+    private void OnShowMain() => ShowMainFromTray();
 
     /// <summary>
     /// 从桌面预览返回时恢复主窗。关键：先把 WindowState 脱离 Minimized 再 Show——
     /// 否则 Show 触发 OnStateChanged 时若仍是 Minimized 且开启「最小化到托盘」，
     /// 会被立刻重新 Hide 回托盘，表现为「主程序最小化到托盘后没恢复」。
+    /// 注意：桌面预览结束时预览窗随后要自己 Activate 带回前台，因此这里只做显示恢复，
+    /// 不做强制置前，避免抢走预览窗焦点（此处刻意与托盘入口分开）。
     /// </summary>
     public void RestoreFromDesktopPreview()
     {
@@ -971,6 +1000,108 @@ public partial class MainWindow : Window
             Show();
         Activate();
     }
+
+    /// <summary>
+    /// 托盘双击/「打开主界面」菜单专用：先按普通方式恢复显示，再强制置前取得焦点。
+    /// 托盘点击时前台属于 Shell/其它程序，Windows 的前台锁定会让普通 Activate() 静默失败
+    /// （仅任务栏闪烁，窗口仍压在别的窗口后面），故用 AttachThreadInput + ALT 键 + TOPMOST
+    /// 往返的组合强制把主窗带到最前，最后再落回普通层级（不保持置顶）。
+    /// </summary>
+    private void ShowMainFromTray()
+    {
+        RestoreFromDesktopPreview();
+        ForceForegroundFromTray();
+    }
+
+    private void ForceForegroundFromTray()
+    {
+        try
+        {
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero)
+                return;
+
+            // 附加到当前前台线程，绕开「只有前台线程才能设置前台窗口」的系统限制。
+            var foreground = GetForegroundWindow();
+            var fgThread = GetWindowThreadProcessId(foreground, IntPtr.Zero);
+            var currentThread = GetCurrentThreadId();
+            var attached = fgThread != 0 && fgThread != currentThread
+                && AttachThreadInput(currentThread, fgThread, true);
+            try
+            {
+                // ALT 按下让系统认为发生了用户输入，临时解除前台锁定。
+                keybd_event(VK_MENU, 0, 0, UIntPtr.Zero);
+                try
+                {
+                    ShowWindow(hwnd, SW_RESTORE);
+                    SetForegroundWindow(hwnd);
+                    BringWindowToTop(hwnd);
+
+                    // TOPMOST -> NOTOPMOST 往返：确保窗口被抬到同层级最前，但不长期置顶。
+                    const uint flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+                    SetWindowPos(hwnd, new IntPtr(-1), 0, 0, 0, 0, flags); // HWND_TOPMOST
+                    SetWindowPos(hwnd, new IntPtr(-2), 0, 0, 0, 0, flags); // HWND_NOTOPMOST
+                    SetFocus(hwnd);
+                }
+                finally
+                {
+                    keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+                }
+            }
+            finally
+            {
+                if (attached)
+                    AttachThreadInput(currentThread, fgThread, false);
+            }
+        }
+        catch (Exception ex)
+        {
+            // 置前失败不应阻断窗口恢复，仅记录日志（显示恢复已完成）
+            Logging.ErrorLogger.Log(ex, "托盘打开主界面置前");
+        }
+    }
+
+    private const byte VK_MENU = 0x12;
+    private const uint KEYEVENTF_KEYUP = 0x0002;
+    private const int SW_RESTORE = 9;
+    private const uint SWP_NOSIZE = 0x0001;
+    private const uint SWP_NOMOVE = 0x0002;
+    private const uint SWP_SHOWWINDOW = 0x0040;
+
+    [DllImport("user32.dll")]
+    private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool BringWindowToTop(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr lpdwProcessId);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetFocus(IntPtr hWnd);
 
     /// <summary>
     /// 点 X 的行为取决于「最小化到托盘」设置：开启时隐藏到托盘（程序与壁纸继续后台运行），

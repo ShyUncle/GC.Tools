@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Threading;
 using Application = System.Windows.Application;
 using MessageBox = System.Windows.MessageBox;
+using DynamicWallpaper.Config;
 using DynamicWallpaper.Logging;
 
 namespace DynamicWallpaper;
@@ -88,6 +89,9 @@ public partial class App : Application
         DispatcherUnhandledException -= OnDispatcherUnhandledException;
         AppDomain.CurrentDomain.UnhandledException -= OnDomainUnhandledException;
         TaskScheduler.UnobservedTaskException -= OnUnobservedTaskException;
+
+        // 节流窗口内可能还有未落盘的配置/收藏/分页清单，退出前强制写入。
+        JsonFileStore.FlushAll();
 
         _singleInstanceMutex?.ReleaseMutex();
         base.OnExit(e);

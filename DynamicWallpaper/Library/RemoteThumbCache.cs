@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO;
 using System.Net.Http;
 using System.Security.Cryptography;
@@ -14,6 +15,10 @@ public static class RemoteThumbCache
 {
     private static readonly HttpClient Http = CreateClient();
 
+    /// <summary>同一 URL 的并发下载任务去重：多张卡片/快速刷新同时请求时只真正下载一次。</summary>
+    private static readonly ConcurrentDictionary<string, Task<string?>> InFlight =
+        new(StringComparer.OrdinalIgnoreCase);
+
     public static string Folder { get; } =
         Path.Combine(ConfigService.GetAppDataFolder(), "ThumbCache");
 
@@ -24,25 +29,66 @@ public static class RemoteThumbCache
         return File.Exists(file) ? file : null;
     }
 
-    /// <summary>确保缩略图已下载并返回本地路径；失败返回 null（卡片显示占位样式）。</summary>
+    /// <summary>
+    /// 确保缩略图已下载并返回本地路径；失败返回 null（卡片显示占位样式）。
+    /// 同一 URL 的并发请求共享同一个下载任务，避免重复下载与多任务写同一文件。
+    /// </summary>
     public static async Task<string?> EnsureAsync(string url)
     {
+        var file = GetPath(url);
+        if (File.Exists(file))
+            return file;
+
+        var task = InFlight.GetOrAdd(url, key => DownloadCoreAsync(key));
         try
         {
-            var file = GetPath(url);
-            if (File.Exists(file))
-                return file;
+            return await task.ConfigureAwait(true);
+        }
+        finally
+        {
+            // 只移除本次 awaiting 的那个任务，避免误删后来者新建的任务；
+            // 失败项也移除，允许下次卡片刷新时重试。
+            InFlight.TryRemove(new KeyValuePair<string, Task<string?>>(url, task));
+        }
+    }
 
-            using var response = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+    private static async Task<string?> DownloadCoreAsync(string url)
+    {
+        var file = GetPath(url);
+        var part = file + ".part";
+        try
+        {
+            using var response = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead)
+                .ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
 
-            await using var stream = File.Create(file);
-            await response.Content.CopyToAsync(stream);
+            await using (var stream = new FileStream(part, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                await response.Content.CopyToAsync(stream).ConfigureAwait(false);
+            }
+
+            if (File.Exists(file))
+                File.Delete(file);
+            File.Move(part, file); // 原子替换，避免半成品被当成有效缓存
             return file;
         }
         catch
         {
+            TryDeleteQuiet(part);
             return null;
+        }
+    }
+
+    private static void TryDeleteQuiet(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch
+        {
+            // 忽略清理失败
         }
     }
 

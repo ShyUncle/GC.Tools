@@ -60,15 +60,16 @@ public class WallpaperManager : IDisposable
     /// <summary>
     /// 程序启动时调用：优先恢复上次壁纸；没有任何可用壁纸时不显示壁纸窗口，
     /// 让系统原有壁纸保持可见（不接管桌面）。
+    /// 原生壁纸设置走后台线程，避免启动阶段 SystemParametersInfo 广播阻塞 UI。
     /// </summary>
     /// <returns>实际应用的壁纸；无壁纸时返回 null。</returns>
-    public WallpaperItem? Show()
+    public async Task<WallpaperItem?> ShowAsync()
     {
         var item = ResolveStartupWallpaper();
         if (item == null)
             return null;
 
-        Apply(item);
+        await ApplyAsync(item).ConfigureAwait(true);
         return item;
     }
 
@@ -101,17 +102,18 @@ public class WallpaperManager : IDisposable
 
     /// <summary>
     /// 应用壁纸并记住当前选择：
-    /// 图片走系统原生 SystemParametersInfo API（不创建任何窗口，图标/右键/Win+D 全部原生正常）；
-    /// 视频走 WebView2 壁纸窗口（懒启动并嵌入桌面）。
+    /// 图片走系统原生 SystemParametersInfo API（后台线程调用，避免广播阻塞 UI 消息循环）；
+    /// 视频走 WebView2 壁纸窗口（懒启动并嵌入桌面，需在 UI 线程）。
+    /// 手动设壁纸、启动恢复、自动轮换统一走此异步入口。
     /// </summary>
-    public void Apply(WallpaperItem? item)
+    public async Task ApplyAsync(WallpaperItem? item)
     {
         if (item == null)
             return;
 
         _current = item;
 
-        ApplyVisual(item);
+        await ApplyVisualAsync(item).ConfigureAwait(true);
 
         // 记忆当前壁纸，供下次启动自动恢复。
         _config.LastWallpaperPath = item.Path;
@@ -291,6 +293,22 @@ public class WallpaperManager : IDisposable
     }
 
     /// <summary>
+    /// 轮换进行中修改间隔：直接调整现有定时器的 Interval，不 Stop/Start 重建，
+    /// 避免计时周期意外重置。未启用轮换时无需处理。
+    /// </summary>
+    public void UpdateRotationInterval()
+    {
+        if (_rotationTimer == null)
+            return;
+        if (_config.RotationIntervalSeconds <= 0)
+        {
+            StopRotation();
+            return;
+        }
+        _rotationTimer.Interval = TimeSpan.FromSeconds(_config.RotationIntervalSeconds);
+    }
+
+    /// <summary>
     /// 切换到轮换范围内的下一张壁纸（按设置页配置的一级/二级范围过滤）。
     /// 范围内的在线壁纸即使尚未下载也会参与——轮到时按需下载；下载失败的项自动跳过。
     /// 用 _rotationBusy 防止下载期间定时器再次触发造成重叠。
@@ -336,7 +354,7 @@ public class WallpaperManager : IDisposable
             }
 
             if (next != null)
-                Apply(next);
+                await ApplyAsync(next).ConfigureAwait(true);
         }
         catch (Exception ex)
         {

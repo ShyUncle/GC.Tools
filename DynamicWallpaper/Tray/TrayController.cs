@@ -3,6 +3,7 @@
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Windows.Threading;
 
 /// <summary>
 /// 系统托盘控制器：托盘图标与右键菜单均为 Win32 原生实现（Shell_NotifyIcon + TrackPopupMenu），
@@ -67,6 +68,13 @@ public class TrayController : IDisposable
     private Action? _onPauseRotation;
     private Action? _onResumeRotation;
     private Action? _onExit;
+    // 查询当前是否正在轮换，用于菜单项「暂停/恢复轮换」动态启用禁用。
+    private Func<bool>? _isRotating;
+
+    // Explorer 重启后重建图标的重试定时器（UI 线程），以及释放标志。
+    private DispatcherTimer? _readdTimer;
+    private int _readdAttempts;
+    private bool _disposed;
 
     // 托盘消息窗口单实例，WndProc 通过静态引用分发到当前控制器
     private static TrayController? _current;
@@ -132,13 +140,15 @@ public class TrayController : IDisposable
         Action onNext,
         Action onPauseRotation,
         Action onResumeRotation,
-        Action onExit)
+        Action onExit,
+        Func<bool>? isRotating = null)
     {
         _onShowMain = onShowMain;
         _onNext = onNext;
         _onPauseRotation = onPauseRotation;
         _onResumeRotation = onResumeRotation;
         _onExit = onExit;
+        _isRotating = isRotating;
 
         if (_iconVisible)
             RemoveTrayIcon();
@@ -162,6 +172,13 @@ public class TrayController : IDisposable
 
     public void Dispose()
     {
+        if (_disposed)
+            return;
+        _disposed = true;
+
+        _readdTimer?.Stop();
+        _readdTimer = null;
+
         if (_iconVisible)
             RemoveTrayIcon();
 
@@ -204,7 +221,7 @@ public class TrayController : IDisposable
 
     private void AddTrayIcon()
     {
-        if (!_windowCreated || _icon == IntPtr.Zero)
+        if (_disposed || !_windowCreated || _icon == IntPtr.Zero)
             return;
 
         var data = CreateBaseData();
@@ -225,11 +242,12 @@ public class TrayController : IDisposable
 
     /// <summary>
     /// Explorer 重启后重建托盘图标：立即尝试一次；若失败（Explorer 尚未就绪）
-    /// 则后台每秒重试，最多 5 次（Shell_NotifyIcon 可跨线程调用，不占用 UI 线程）。
+    /// 则用 UI 线程 DispatcherTimer 每秒重试，最多 5 次。
+    /// 图标状态 _iconVisible 只在 UI 线程读写，避免后台线程跨线程改共享状态。
     /// </summary>
     private void ReaddTrayIconWithRetry()
     {
-        if (!_windowCreated)
+        if (_disposed || !_windowCreated)
             return;
 
         _iconVisible = false;
@@ -237,21 +255,27 @@ public class TrayController : IDisposable
         if (_iconVisible)
             return;
 
-        _ = Task.Run(async () =>
+        _readdAttempts = 0;
+        _readdTimer?.Stop();
+        _readdTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _readdTimer.Tick += OnReaddTimerTick;
+        _readdTimer.Start();
+    }
+
+    private void OnReaddTimerTick(object? sender, EventArgs e)
+    {
+        if (_disposed)
         {
-            for (var attempt = 0; attempt < 5 && !_iconVisible; attempt++)
-            {
-                try
-                {
-                    await Task.Delay(1000).ConfigureAwait(false);
-                    AddTrayIcon();
-                }
-                catch
-                {
-                    // 重试失败继续下一轮
-                }
-            }
-        });
+            _readdTimer?.Stop();
+            return;
+        }
+
+        AddTrayIcon();
+        if (_iconVisible || ++_readdAttempts >= 5)
+        {
+            _readdTimer?.Stop();
+            _readdTimer = null;
+        }
     }
 
     // ---------- Win32 原生右键菜单 ----------
@@ -308,12 +332,22 @@ public class TrayController : IDisposable
         {
         }
 
-        AppendMenuW(_menu, 0x0000 /* MF_STRING */, (UIntPtr)MenuShowMain, "打开主界面");
-        AppendMenuW(_menu, 0x0000, (UIntPtr)MenuNext, "下一张");
-        AppendMenuW(_menu, 0x0000, (UIntPtr)MenuPause, "暂停轮换");
-        AppendMenuW(_menu, 0x0000, (UIntPtr)MenuResume, "恢复轮换");
+        const uint mfString = 0x0000;
+        const uint mfDisabledGrayed = 0x0003; // MF_DISABLED | MF_GRAYED
+
+        AppendMenuW(_menu, mfString, (UIntPtr)MenuShowMain, "打开主界面");
+        AppendMenuW(_menu, mfString, (UIntPtr)MenuNext, "下一张");
+
+        // 按当前轮换状态动态启用/禁用：正在轮换时只能「暂停」，否则只能「恢复」，
+        // 避免两个操作同时可点造成状态误操作。
+        var rotating = _isRotating?.Invoke() ?? false;
+        AppendMenuW(_menu, rotating ? mfString : mfDisabledGrayed,
+            (UIntPtr)MenuPause, "暂停轮换");
+        AppendMenuW(_menu, rotating ? mfDisabledGrayed : mfString,
+            (UIntPtr)MenuResume, "恢复轮换");
+
         AppendMenuW(_menu, 0x0800 /* MF_SEPARATOR */, UIntPtr.Zero, null);
-        AppendMenuW(_menu, 0x0000, (UIntPtr)MenuExit, "退出");
+        AppendMenuW(_menu, mfString, (UIntPtr)MenuExit, "退出");
     }
 
     /// <summary>窗口 DPI 缩放比（用于把 DIP 偏移换算为物理像素）。</summary>

@@ -549,7 +549,23 @@ public partial class WallpaperForm : Window
         _attachAttempts = 0;
 
         if (_hwnd != IntPtr.Zero && IsWindow(_hwnd))
+        {
+            // 先脱离桌面父窗口，再把挂载时附加的 WS_CHILD / WS_EX_LAYERED 清除，
+            // 恢复成普通顶层窗口。否则残留的子窗口/分层样式会在下次 Show/Attach 时
+            // 造成可见性与 z 序状态错乱（12-15 日志中"关闭窗口后无法设置可见性"即此类隐患）。
             SetParent(_hwnd, IntPtr.Zero);
+
+            var style = GetWindowLongPtr(_hwnd, GWL_STYLE);
+            if ((style & WS_CHILD) != 0)
+                SetWindowLongPtr(_hwnd, GWL_STYLE, style & ~WS_CHILD);
+
+            var exStyle = GetWindowLongPtr(_hwnd, GWL_EXSTYLE);
+            if ((exStyle & WS_EX_LAYERED) != 0)
+                SetWindowLongPtr(_hwnd, GWL_EXSTYLE, exStyle & ~WS_EX_LAYERED);
+
+            SetWindowPos(_hwnd, IntPtr.Zero, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
 
         _attached = false;
         _wallpaperWorkerW = IntPtr.Zero;

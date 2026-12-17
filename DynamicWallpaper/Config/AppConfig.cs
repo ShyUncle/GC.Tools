@@ -9,7 +9,10 @@ namespace DynamicWallpaper.Config
         public bool AutoStartRotation { get; set; }
         public bool MinimizeToTray { get; set; } = true;
 
-        /// <summary>上次显示的壁纸路径，启动时自动恢复；路径失效时回退到库中第一张。</summary>
+        /// <summary>
+        /// 上次显示的壁纸路径，启动时自动恢复；路径失效时不接管桌面、保持系统原壁纸可见
+        /// （不会回退到库中其它壁纸）。
+        /// </summary>
         public string? LastWallpaperPath { get; set; }
 
         public string ThumbnailCacheFolder { get; set; } = "thumbnails";
@@ -84,9 +87,10 @@ namespace DynamicWallpaper.Config
                     return config;
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // 配置损坏时返回默认配置
+                // 配置损坏时返回默认配置；记录日志便于发现配置异常
+                Logging.ErrorLogger.Log(ex, "读取 config.json 失败");
             }
 
             return new AppConfig { ConfigPath = path };
@@ -101,11 +105,13 @@ namespace DynamicWallpaper.Config
                     WriteIndented = true
                 });
 
-                File.WriteAllText(config.ConfigPath, json);
+                // 原子写入 + 后台节流：配置较小但保存频繁（每次改设置/轮换开关），
+                // 避免同步磁盘 I/O 阻塞 UI，退出前由 App.OnExit 统一 FlushAll 落盘。
+                JsonFileStore.Schedule(config.ConfigPath, json);
             }
             catch
             {
-                // 保存失败时不阻断程序运行
+                // 序列化失败时不阻断程序运行
             }
         }
     }
