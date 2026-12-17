@@ -139,10 +139,15 @@ namespace DynamicWallpaper.Library;
         }
 
         // 清理已不存在的元数据键，避免无限增长（在线项按 URL 键保留）。
+        // 关键：被收藏（Favorite=true）的键即使已被分页缓存淘汰、当前不在列表里也必须保留，
+        // 否则分页缓存淘汰最旧页后，用户收藏过的壁纸会永久丢失收藏状态。收藏属于用户数据，
+        // 生命周期独立于会滚动淘汰的浏览缓存。
         var validKeys = _items.Select(KeyOf)
             .Where(k => !string.IsNullOrWhiteSpace(k))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (var key in _metadata.Keys.Where(k => !validKeys.Contains(k)).ToList())
+        foreach (var key in _metadata.Keys
+                     .Where(k => !validKeys.Contains(k) && !_metadata[k].Favorite)
+                     .ToList())
             _metadata.Remove(key);
     }
 

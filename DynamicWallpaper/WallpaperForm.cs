@@ -154,6 +154,7 @@ public partial class WallpaperForm : Window
 
     private bool _webReady;
     private string? _pendingNavigation;
+    private bool _isClosed;
 
     /// <summary>主屏物理像素边界（左上角原点），与 WinForms Screen.PrimaryScreen.Bounds 等价。</summary>
     private readonly record struct NativeRect(int X, int Y, int Width, int Height);
@@ -214,10 +215,26 @@ public partial class WallpaperForm : Window
 
         Closed += (_, _) =>
         {
+            _isClosed = true;
             _attachTimer.Stop();
             _zOrderWatchdog.Stop();
             DetachFromDesktop();
             StopContent();
+
+            // 显式释放原生窗口钩子与 WebView2。仅关闭 WPF 窗口不足以保证
+            // Chromium 视频解码器和浏览进程立即退出，反复创建壁纸窗时会累积内存。
+            try
+            {
+                if (_hwnd != IntPtr.Zero)
+                    HwndSource.FromHwnd(_hwnd)?.RemoveHook(WndProc);
+            }
+            catch
+            {
+                // 窗口关闭阶段 HwndSource 可能已释放
+            }
+
+            try { _webView.Dispose(); }
+            catch { /* 已释放时忽略 */ }
         };
     }
 
@@ -238,6 +255,8 @@ public partial class WallpaperForm : Window
         try
         {
             await _webView.EnsureCoreWebView2Async();
+            if (_isClosed)
+                return;
 
             var settings = _webView.CoreWebView2.Settings;
             settings.AreDevToolsEnabled = false;
@@ -256,6 +275,8 @@ public partial class WallpaperForm : Window
         }
         catch (Exception ex)
         {
+            if (_isClosed)
+                return;
             DynamicWallpaper.Logging.ErrorLogger.Log(ex, "壁纸窗口 WebView2 初始化");
             AttachStatus = "WebView2 初始化失败：请确认系统已安装 Microsoft WebView2 运行时";
         }
@@ -606,7 +627,7 @@ public partial class WallpaperForm : Window
     /// <summary>在壁纸窗口中播放视频（HTML5 video，静音循环铺满）。</summary>
     public void SetVideoWallpaper(string filePath)
     {
-        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+        if (_isClosed || string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
             return;
 
         EnsureWebViewInitialized();

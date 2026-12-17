@@ -956,12 +956,7 @@ public partial class MainWindow : Window
         ChromeTopBorder.CornerRadius = maximized ? new CornerRadius(0) : new CornerRadius(12, 12, 0, 0);
     }
 
-    private void OnShowMain()
-    {
-        Show();
-        WindowState = WindowState.Normal;
-        Activate();
-    }
+    private void OnShowMain() => RestoreFromDesktopPreview();
 
     /// <summary>
     /// 从桌面预览返回时恢复主窗。关键：先把 WindowState 脱离 Minimized 再 Show——
@@ -977,19 +972,31 @@ public partial class MainWindow : Window
         Activate();
     }
 
-    /// <summary>点 X = 最小化到托盘（程序与壁纸继续后台运行）；托盘「退出」才真正退出。</summary>
+    /// <summary>
+    /// 点 X 的行为取决于「最小化到托盘」设置：开启时隐藏到托盘（程序与壁纸继续后台运行），
+    /// 关闭时真正退出程序。托盘「退出」始终真正退出。
+    /// </summary>
     protected override void OnClosing(CancelEventArgs e)
     {
         if (!_isExiting)
         {
-            e.Cancel = true;
-            Hide();
-
-            if (!_hasShownTrayHint)
+            if (_config.MinimizeToTray)
             {
-                _hasShownTrayHint = true;
-                _tray.ShowBalloon("动态壁纸仍在运行",
-                    "主窗体已最小化到系统托盘，壁纸继续生效；右键托盘图标可退出程序。");
+                e.Cancel = true;
+                Hide();
+
+                if (!_hasShownTrayHint)
+                {
+                    _hasShownTrayHint = true;
+                    _tray.ShowBalloon("动态壁纸仍在运行",
+                        "主窗体已最小化到系统托盘，壁纸继续生效；右键托盘图标可退出程序。");
+                }
+            }
+            else
+            {
+                // 未开启托盘模式：点 X 走完整退出流程（清理壁纸窗口/托盘/配置）。
+                e.Cancel = true;
+                OnExit();
             }
 
             return;

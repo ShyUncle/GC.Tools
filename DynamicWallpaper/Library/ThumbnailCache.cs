@@ -79,12 +79,13 @@ public static class ThumbnailCache
     private static BitmapSource? ExtractVideoThumbnail(string sourcePath, int width, int height)
     {
         IntPtr hBitmap = IntPtr.Zero;
+        IShellItemImageFactory? factory = null;
 
         try
         {
             var iid = typeof(IShellItemImageFactory).GUID;
             var hr = SHCreateItemFromParsingName(sourcePath, IntPtr.Zero, ref iid,
-                out IShellItemImageFactory? factory);
+                out factory);
 
             if (hr != 0 || factory == null)
                 return null;
@@ -109,6 +110,14 @@ public static class ThumbnailCache
         {
             if (hBitmap != IntPtr.Zero)
                 DeleteObject(hBitmap);
+
+            // Shell COM 对象不会随 GC 立即释放；视频缩略图批量生成时及时释放，
+            // 避免反复提取首帧累积 COM 引用和原生内存。
+            if (factory != null)
+            {
+                try { Marshal.ReleaseComObject(factory); }
+                catch { /* 已释放或非 COM 包装时忽略 */ }
+            }
         }
     }
 

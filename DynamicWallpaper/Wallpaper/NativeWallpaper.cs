@@ -56,6 +56,15 @@ internal static class NativeWallpaper
         }
     }
 
+    /// <summary>
+    /// 在后台线程设置图片壁纸。
+    /// SPI_SETDESKWALLPAPER 会同步广播 WM_SETTINGCHANGE，可能等待其它窗口处理消息；
+    /// 若直接在 WPF UI 线程调用，极端情况下会与窗口消息处理互相等待，表现为界面假死，
+    /// 直到点击托盘等操作推进消息队列才继续。因此预览流程统一走此异步入口。
+    /// </summary>
+    public static Task<bool> SetImageWallpaperAsync(string imagePath) =>
+        Task.Run(() => SetImageWallpaper(imagePath));
+
     [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
     private static extern bool SystemParametersInfo(uint uiAction, uint uiParam,
         string? pvParam, uint fWinIni);

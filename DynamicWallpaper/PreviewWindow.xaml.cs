@@ -33,6 +33,7 @@ public partial class PreviewWindow : Window
     private int _previewSecondsLeft;
     private bool _desktopPreviewActive;
     private bool _previewClosing;
+    private bool _windowClosed;
     private List<IntPtr> _minimizedWindows = new();
     private const int PreviewSeconds = 10;
 
@@ -148,6 +149,8 @@ public partial class PreviewWindow : Window
                 UserDataFolder = Path.Combine(ConfigService.GetAppDataFolder(), "WebView2Preview")
             };
             await PreviewVideoView.EnsureCoreWebView2Async();
+            if (_windowClosed)
+                return;
 
             var settings = PreviewVideoView.CoreWebView2.Settings;
             settings.AreDevToolsEnabled = false;
@@ -165,6 +168,8 @@ public partial class PreviewWindow : Window
         }
         catch (Exception ex)
         {
+            if (_windowClosed)
+                return;
             ErrorLogger.Log(ex, "预览视频 WebView2 初始化");
             ShowVideoFail();
         }
@@ -209,7 +214,10 @@ public partial class PreviewWindow : Window
         try
         {
             if (PreviewVideoView.CoreWebView2 != null)
+            {
+                PreviewVideoView.CoreWebView2.WebMessageReceived -= OnVideoErrorReceived;
                 PreviewVideoView.CoreWebView2.Navigate("about:blank");
+            }
         }
         catch
         {
@@ -242,9 +250,9 @@ public partial class PreviewWindow : Window
     /// 桌面浮窗显示 10 秒倒计时；到时或点击「结束预览」后立即还原原壁纸并回到本预览窗。
     /// 全程不改记忆壁纸、不写配置。
     /// </summary>
-    private void OnTryRun(object sender, RoutedEventArgs e)
+    private async void OnTryRun(object sender, RoutedEventArgs e)
     {
-        if (_manager == null || _desktopPreviewActive)
+        if (_manager == null || _desktopPreviewActive || _previewClosing)
             return;
 
         // 在线内容未就绪时不允许预览（文件必须已下载到本地）。
@@ -255,11 +263,14 @@ public partial class PreviewWindow : Window
             return;
         }
 
+        _desktopPreviewActive = true;
+        TryRunBtn.IsEnabled = false;
+
         try
         {
             // 1) 临时应用壁纸（保存原状态，不写配置，不动 _current）。
-            _manager.BeginPreview(Item);
-            _desktopPreviewActive = true;
+            //    图片设置走后台线程，避免 SystemParametersInfo 同步广播堵住 UI 消息循环。
+            await _manager.BeginPreviewAsync(Item);
 
             // 诊断：确认壁纸是否真正应用到桌面。
             ErrorLogger.Log($"桌面预览启动：类型={Item.Type} 路径={Item.Path} "
@@ -282,13 +293,11 @@ public partial class PreviewWindow : Window
             _previewTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
             _previewTimer.Tick += OnPreviewTick;
             _previewTimer.Start();
-
-            TryRunBtn.IsEnabled = false;
         }
         catch (Exception ex)
         {
             ErrorLogger.Log(ex, "桌面预览启动");
-            EndTryRun(); // 出错立即还原，避免停留在预览态
+            await EndTryRunCoreAsync(); // 出错立即还原，避免停留在预览态
             MessageBox.Show(this, "无法进入桌面预览：" + ex.Message, "桌面预览",
                 MessageBoxButton.OK, MessageBoxImage.Warning);
         }
@@ -305,8 +314,14 @@ public partial class PreviewWindow : Window
         _desktopOverlay?.SetCountdown(_previewSecondsLeft);
     }
 
-    /// <summary>结束桌面预览：停表、关浮窗、还原壁纸、恢复程序窗口。可重复调用（幂等）。</summary>
-    private void EndTryRun()
+    /// <summary>
+    /// 结束桌面预览：停表、关浮窗、先恢复程序窗口，再异步还原原壁纸。可重复调用（幂等）。
+    /// 关键：SystemParametersInfo 可能同步等待其它窗口处理广播消息，绝不能堵住 WPF UI 线程；
+    /// 因此先恢复主窗/预览窗和托盘可响应状态，再在后台等待原生壁纸还原。
+    /// </summary>
+    private async void EndTryRun() => await EndTryRunCoreAsync();
+
+    private async Task EndTryRunCoreAsync()
     {
         if (!_desktopPreviewActive)
             return;
@@ -324,8 +339,11 @@ public partial class PreviewWindow : Window
             if (overlay != null && overlay.IsLoaded)
                 overlay.Close();
 
-            _manager?.EndPreview();
+            // 先恢复窗口与消息循环，保证即使原生壁纸 API 耗时，托盘和界面仍可响应。
             RestoreFromDesktop();
+
+            if (_manager != null)
+                await _manager.EndPreviewAsync();
         }
         catch (Exception ex)
         {
@@ -355,7 +373,7 @@ public partial class PreviewWindow : Window
         var wallpaperHandle = _manager?.WallpaperWindowHandle ?? IntPtr.Zero;
         if (wallpaperHandle != IntPtr.Zero)
             exclude.Add(wallpaperHandle);
-        DesktopWindowController.MinimizeOthers(exclude);
+        _minimizedWindows = DesktopWindowController.MinimizeOthers(exclude);
 
         // 2) 隐藏本程序窗口。
         if (Owner != null && Owner.IsVisible)
@@ -368,11 +386,11 @@ public partial class PreviewWindow : Window
     private void RestoreFromDesktop()
     {
         // 1) 恢复被收起的其它窗口（精确还原到最小化前的状态）。
-        //if (_minimizedWindows.Count > 0)
-        //{
-        //    DesktopWindowController.Restore(_minimizedWindows);
-        //    _minimizedWindows.Clear();
-        //}
+        if (_minimizedWindows.Count > 0)
+        {
+            DesktopWindowController.Restore(_minimizedWindows);
+            _minimizedWindows.Clear();
+        }
 
         // 2) 恢复主窗：用 MainWindow 专用方法，先脱离 Minimized 再 Show，
         //    避免 Show 触发 OnStateChanged 时又把它 Hide 回托盘。
@@ -386,12 +404,16 @@ public partial class PreviewWindow : Window
                 Owner.Show();
         }
 
-        // 3) 恢复预览窗并带回前台。
-        if (!IsVisible)
-            Show();
-        if (WindowState == WindowState.Minimized)
-            WindowState = WindowState.Normal;
-        Activate();
+        // 3) 恢复预览窗并带回前台。若预览窗已关闭（例如关闭过程中触发兜底还原），
+        //    不能再 Show，但仍需继续完成壁纸还原。
+        if (!_windowClosed)
+        {
+            if (!IsVisible)
+                Show();
+            if (WindowState == WindowState.Minimized)
+                WindowState = WindowState.Normal;
+            Activate();
+        }
     }
 
     protected override void OnPreviewKeyDown(KeyEventArgs e)
@@ -411,6 +433,7 @@ public partial class PreviewWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         // 预览窗被关闭时若仍处在桌面预览态，确保还原壁纸与窗口，避免残留。
+        _windowClosed = true;
         EndTryRun();
         base.OnClosed(e);
     }

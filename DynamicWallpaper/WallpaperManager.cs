@@ -139,16 +139,17 @@ public class WallpaperManager : IDisposable
 
     /// <summary>
     /// 开始「桌面 10 秒预览」：临时把指定壁纸应用到桌面，不改记忆壁纸、不写配置、不动 _current。
-    /// 预览期间保留原壁纸状态，结束时由 EndPreview 精确还原。
+    /// 预览期间保留原壁纸状态，结束时由 EndPreviewAsync 精确还原。
+    /// 图片壁纸的 SystemParametersInfo 在后台线程执行，避免阻塞 WPF 消息循环。
     /// </summary>
-    public void BeginPreview(WallpaperItem item)
+    public async Task BeginPreviewAsync(WallpaperItem item)
     {
         if (item == null || string.IsNullOrWhiteSpace(item.Path) || !File.Exists(item.Path))
             return;
 
         // 已在预览中则先还原，避免状态叠加。
         if (_previewBackup != null)
-            EndPreview();
+            await EndPreviewAsync().ConfigureAwait(true);
 
         _previewBackup = new PreviewBackup(
             NativeWallpaper.GetImageWallpaper(),
@@ -158,7 +159,7 @@ public class WallpaperManager : IDisposable
         // 预览期间暂停自动轮换，避免倒计时内壁纸被轮换覆盖；结束预览后恢复原轮换状态。
         StopRotation();
 
-        ApplyVisual(item);
+        await ApplyVisualAsync(item).ConfigureAwait(true);
     }
 
     /// <summary>
@@ -186,8 +187,29 @@ public class WallpaperManager : IDisposable
         }
     }
 
-    /// <summary>结束临时预览，还原到预览前的壁纸与轮换状态。</summary>
-    public void EndPreview()
+    /// <summary>
+    /// 图片壁纸异步显示：窗口显隐仍在 UI 线程操作，原生 SPI 调用放到后台线程。
+    /// </summary>
+    private async Task ApplyVisualAsync(WallpaperItem item)
+    {
+        if (item.Type == WallpaperType.Video)
+        {
+            ApplyVisual(item);
+            return;
+        }
+
+        HideWallpaperWindow();
+        var success = await NativeWallpaper.SetImageWallpaperAsync(item.Path).ConfigureAwait(true);
+        _wallpaperForm.AttachStatus = success
+            ? "图片壁纸：已设为系统桌面壁纸（原生显示）"
+            : "图片壁纸：系统 API 设置失败";
+    }
+
+    /// <summary>
+    /// 结束临时预览，还原到预览前的壁纸与轮换状态。
+    /// 原生壁纸还原在后台执行，调用方可在等待期间继续处理托盘、窗口等 UI 消息。
+    /// </summary>
+    public async Task EndPreviewAsync()
     {
         var backup = _previewBackup;
         if (backup == null)
@@ -199,18 +221,16 @@ public class WallpaperManager : IDisposable
             // 预览前没有壁纸：撤掉壁纸窗口，恢复系统原生壁纸。
             if (_windowShown)
             {
-                _wallpaperForm.DetachFromDesktop();
-                if (_wallpaperForm.IsVisible)
-                    _wallpaperForm.Hide();
+                HideWallpaperWindow();
                 _windowShown = false;
             }
             if (!string.IsNullOrWhiteSpace(backup.NativeWallpaper))
-                NativeWallpaper.SetImageWallpaper(backup.NativeWallpaper);
+                await NativeWallpaper.SetImageWallpaperAsync(backup.NativeWallpaper).ConfigureAwait(true);
         }
         else
         {
             // 预览前有壁纸（图片或视频），重新应用它（不改 _current 因为从未变过，也不写配置）。
-            ApplyVisual(backup.CurrentItem);
+            await ApplyVisualAsync(backup.CurrentItem).ConfigureAwait(true);
         }
 
         if (backup.WasRotating)
@@ -242,6 +262,10 @@ public class WallpaperManager : IDisposable
         _wallpaperForm.DetachFromDesktop();
         if (_wallpaperForm.IsVisible)
             _wallpaperForm.Hide();
+
+        // 图片壁纸不需要视频继续解码。仅 Hide 窗口不会停止 WebView2 中的 video，
+        // 会持续占用 CPU/GPU 和内存；切回视频时 SetVideoWallpaper 会重新加载并播放。
+        _wallpaperForm.StopContent();
     }
 
     public void StartRotation()

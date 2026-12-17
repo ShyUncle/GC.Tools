@@ -809,9 +809,12 @@ public class OnlineWallpaperService
 
     private async Task<string?> DownloadAsync(string url)
     {
+        // 先写 .part 临时文件，下载完整后再原子改名到目标路径。
+        // 避免中断时残留半成品被 TryGetCachedPath 误判为有效缓存（实际打不开/播放失败）。
+        var file = Path.Combine(CacheFolder, CacheFileName(url));
+        var part = file + ".part";
         try
         {
-            var file = Path.Combine(CacheFolder, CacheFileName(url));
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             // 大文件（Pexels HD 视频可达几十 MB）独立长超时，不受全局 20 秒限制
             using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(3));
@@ -820,13 +823,34 @@ public class OnlineWallpaperService
                 .ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
 
-            await using var stream = File.Create(file);
-            await response.Content.CopyToAsync(stream, cts.Token).ConfigureAwait(false);
+            await using (var stream = new FileStream(part, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                await response.Content.CopyToAsync(stream, cts.Token).ConfigureAwait(false);
+            }
+
+            // 下载完整后原子替换：目标存在则覆盖，失败时保留 .part 不污染正式缓存。
+            if (File.Exists(file))
+                File.Delete(file);
+            File.Move(part, file);
             return file;
         }
         catch
         {
+            TryDeleteQuiet(part); // 清理半成品，避免累积垃圾文件
             return null;
+        }
+    }
+
+    private static void TryDeleteQuiet(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch
+        {
+            // 文件被占用等情况下忽略，下次启动可再清理
         }
     }
 }
