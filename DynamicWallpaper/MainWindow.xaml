@@ -725,7 +725,7 @@
                                          LostFocus="OnIntervalLostFocus" KeyDown="OnIntervalKeyDown"/>
                             </Grid>
 
-                            <!-- 轮换范围（一级下拉 + 二级分类下拉） -->
+                            <!-- 轮换范围 -->
                             <Grid Margin="2,8,0,14">
                                 <Grid.RowDefinitions>
                                     <RowDefinition Height="Auto"/>
@@ -734,7 +734,7 @@
                                 <StackPanel Grid.Row="0" Margin="0,0,0,10">
                                     <TextBlock Text="轮换范围" FontSize="14" FontWeight="Medium"
                                                Foreground="{StaticResource TextPrimaryBrush}"/>
-                                    <TextBlock Text="选择自动轮换时从哪个范围取壁纸；动态/静态壁纸可再按二级分类筛选"
+                                    <TextBlock Text="选择自动轮换时从哪个范围取壁纸"
                                                FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}"
                                                TextWrapping="Wrap" Margin="0,2,0,0"/>
                                 </StackPanel>
@@ -742,13 +742,6 @@
                                     <ComboBox x:Name="RotationScopeCombo" Width="180" Height="32"
                                               VerticalContentAlignment="Center"
                                               SelectionChanged="OnRotationScopeChanged"/>
-                                    <TextBlock x:Name="RotationCategoryLabel" Text="二级分类"
-                                               FontSize="12.5" VerticalAlignment="Center"
-                                               Foreground="{StaticResource TextPrimaryBrush}"
-                                               Margin="18,0,10,0"/>
-                                    <ComboBox x:Name="RotationCategoryCombo" Width="180" Height="32"
-                                              VerticalContentAlignment="Center"
-                                              SelectionChanged="OnRotationCategoryChanged"/>
                                 </StackPanel>
                             </Grid>
                         </StackPanel>

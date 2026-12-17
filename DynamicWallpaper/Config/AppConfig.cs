@@ -30,11 +30,8 @@ namespace DynamicWallpaper.Config
         /// </summary>
         public string PexelsApiKey { get; set; } = "";
 
-        /// <summary>轮换范围一级分类：dynamic(动态壁纸)/static(静态壁纸)/favorites(我的收藏)/uploads(我的壁纸)。</summary>
-        public string RotationScope { get; set; } = "static";
-
-        /// <summary>轮换范围二级分类（仅动态/静态壁纸生效；null 或空=全部）。</summary>
-        public string? RotationCategory { get; set; }
+        /// <summary>轮换范围：favorites(我的收藏)/uploads(我的壁纸)。旧值 dynamic/static 会自动迁移到 favorites。</summary>
+        public string RotationScope { get; set; } = "favorites";
     }
     public static class ConfigService
     {

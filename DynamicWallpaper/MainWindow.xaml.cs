@@ -58,6 +58,8 @@ public partial class MainWindow : Window
         _library = new WallpaperLibrary(_config);
         _manager = new WallpaperManager(_library, _config);
         _online = new OnlineWallpaperService(_config);
+        // 轮换范围内的在线壁纸若未下载，轮到时按需下载（复用在线服务缓存）。
+        _manager.DownloadAsync = _online.EnsureDownloadedAsync;
 
         CardsList.ItemsSource = _items;
         SearchBox.Text = string.Empty;
@@ -105,9 +107,7 @@ public partial class MainWindow : Window
 
         SyncSettingsUi();
 
-        // 轮换范围从配置恢复（一级范围 + 二级分类），并同步到管理器
-        _manager.RotationScope = _config.RotationScope;
-        _manager.RotationCategory = _config.RotationCategory;
+        // 轮换范围从配置恢复；旧值迁移与管理器同步在 SetupRotationControls 内完成
         SetupRotationControls();
 
         // 启动不发起网络请求：分页缓存（pages.json）命中即秒开；
@@ -884,7 +884,7 @@ public partial class MainWindow : Window
             _manager.StartRotation();
     }
 
-    // ---------- 轮换范围选择（一级范围下拉 + 二级分类下拉） ----------
+    // ---------- 轮换范围选择 ----------
 
     private bool _rotationUiReady;
 
@@ -896,10 +896,17 @@ public partial class MainWindow : Window
         void AddItem(System.Windows.Controls.ComboBox combo, string label, string tag)
             => combo.Items.Add(new ComboBoxItem { Content = label, Tag = tag });
 
-        AddItem(RotationScopeCombo, "动态壁纸", "dynamic");
-        AddItem(RotationScopeCombo, "静态壁纸", "static");
+        // 轮换渠道仅保留「我的收藏 / 我的壁纸」；动态/静态壁纸渠道已移除。
         AddItem(RotationScopeCombo, "我的收藏", "favorites");
         AddItem(RotationScopeCombo, "我的壁纸", "uploads");
+
+        // 旧配置可能存着已移除的 dynamic/static（或空值），迁移到「我的收藏」并写回。
+        if (_config.RotationScope is not ("favorites" or "uploads"))
+        {
+            _config.RotationScope = "favorites";
+            ConfigService.Save(_config);
+        }
+        _manager.RotationScope = _config.RotationScope;
 
         var scopeIndex = -1;
         for (var i = 0; i < RotationScopeCombo.Items.Count; i++)
@@ -914,43 +921,9 @@ public partial class MainWindow : Window
         RotationScopeCombo.SelectedIndex = scopeIndex < 0 ? 0 : scopeIndex;
 
         _rotationUiReady = true;
-        RefreshRotationCategoryCombo();
 
         // 初始选中项设置完成后再挂事件，避免初始化时误触发保存
         RotationScopeCombo.SelectionChanged += OnRotationScopeChanged;
-        RotationCategoryCombo.SelectionChanged += OnRotationCategoryChanged;
-    }
-
-    /// <summary>二级分类下拉：动态/静态壁纸为「全部 + 7 个一级分类」；我的收藏/我的壁纸隐藏（无二级分类）。</summary>
-    private void RefreshRotationCategoryCombo()
-    {
-        var isMedia = _config.RotationScope is "dynamic" or "static";
-        RotationCategoryLabel.Visibility = isMedia ? Visibility.Visible : Visibility.Collapsed;
-        RotationCategoryCombo.Visibility = isMedia ? Visibility.Visible : Visibility.Collapsed;
-
-        RotationCategoryCombo.Items.Clear();
-        if (!isMedia)
-            return;
-
-        void AddItem(string label, string tag)
-            => RotationCategoryCombo.Items.Add(new ComboBoxItem { Content = label, Tag = tag });
-
-        AddItem("全部", "");
-        foreach (var category in OnlineWallpaperService.Categories)
-            AddItem(category.Name, category.Name);
-
-        var current = _config.RotationCategory ?? "";
-        var index = 0;
-        for (var i = 0; i < RotationCategoryCombo.Items.Count; i++)
-        {
-            if (RotationCategoryCombo.Items[i] is ComboBoxItem { Tag: string t } &&
-                string.Equals(t, current, StringComparison.Ordinal))
-            {
-                index = i;
-                break;
-            }
-        }
-        RotationCategoryCombo.SelectedIndex = index;
     }
 
     private void OnRotationScopeChanged(object sender, SelectionChangedEventArgs e)
@@ -961,23 +934,6 @@ public partial class MainWindow : Window
 
         _config.RotationScope = tag;
         _manager.RotationScope = tag;
-
-        // 切换一级范围后重置二级分类为「全部」
-        _config.RotationCategory = null;
-        _manager.RotationCategory = null;
-        ConfigService.Save(_config);
-
-        RefreshRotationCategoryCombo();
-    }
-
-    private void OnRotationCategoryChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (!_uiReady || !_rotationUiReady ||
-            RotationCategoryCombo.SelectedItem is not ComboBoxItem { Tag: string tag })
-            return;
-
-        _config.RotationCategory = tag.Length == 0 ? null : tag;
-        _manager.RotationCategory = _config.RotationCategory;
         ConfigService.Save(_config);
     }
 

@@ -43,6 +43,14 @@ public partial class WallpaperForm : Window
     private const int WS_EX_LAYERED = 0x00080000;
     private const uint LWA_ALPHA = 0x00000002;
 
+    // 桌面壁纸窗口必须让鼠标消息穿透到下方的图标层（SHELLDLL_DefView），
+    // 否则全屏壁纸窗口会拦截桌面点击/右键，导致桌面右键菜单无法显示。
+    private const long WS_EX_TRANSPARENT = 0x00000020L;
+    private const long WS_EX_NOACTIVATE = 0x08000000L;
+    private const long WS_EX_TOOLWINDOW = 0x00000080L;
+
+    private const uint SWP_FRAMECHANGED = 0x0020;
+
     [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern IntPtr FindWindow(string? lpClassName, string? lpWindowName);
 
@@ -258,6 +266,26 @@ public partial class WallpaperForm : Window
         base.OnSourceInitialized(e);
         _hwnd = new WindowInteropHelper(this).Handle;
         HwndSource.FromHwnd(_hwnd)?.AddHook(WndProc);
+        ApplyMouseTransparentStyles();
+    }
+
+    /// <summary>
+    /// 给壁纸窗口加鼠标穿透样式：WS_EX_TRANSPARENT（点击/右键穿透到下方桌面图标层）、
+    /// WS_EX_NOACTIVATE（不抢焦点）、WS_EX_TOOLWINDOW（不进 Alt-Tab）。
+    /// 这是桌面右键菜单能否正常弹出的关键——缺了它，全屏壁纸窗口会拦截所有鼠标消息。
+    /// </summary>
+    private void ApplyMouseTransparentStyles()
+    {
+        if (_hwnd == IntPtr.Zero || !IsWindow(_hwnd))
+            return;
+        var exStyle = GetWindowLongPtr(_hwnd, GWL_EXSTYLE);
+        var desired = exStyle | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+        if (exStyle == desired)
+            return;
+        SetWindowLongPtr(_hwnd, GWL_EXSTYLE, desired);
+        // 通知系统样式已变更，立即生效。
+        SetWindowPos(_hwnd, IntPtr.Zero, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
 
     protected override void OnContentRendered(EventArgs e)
@@ -434,6 +462,10 @@ public partial class WallpaperForm : Window
 
             SetWindowPos(_hwnd, _zOrderAfter, 0, 0, 0, 0,
                 SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+
+            // SetParent / SetLayeredWindowAttributes 可能重置扩展样式，
+            // 挂载完成后再次确保鼠标穿透样式在位（桌面右键能否弹出的关键）。
+            ApplyMouseTransparentStyles();
 
             _wallpaperWorkerW = host.Parent;
             _attached = true;

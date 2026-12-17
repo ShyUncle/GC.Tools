@@ -36,14 +36,19 @@ public class WallpaperManager : IDisposable
     /// <summary>当前使用中的壁纸（启动恢复/手动应用/轮换后更新）。</summary>
     public WallpaperItem? CurrentItem => _current;
 
-    /// <summary>轮换范围一级分类：dynamic/static/favorites/uploads（其他值=全部壁纸）。</summary>
-    public string RotationScope { get; set; } = "all";
-
-    /// <summary>轮换范围二级分类（仅动态/静态壁纸生效；null=全部）。</summary>
-    public string? RotationCategory { get; set; }
+    /// <summary>轮换范围：favorites（我的收藏）/ uploads（我的壁纸）（其他值=全部壁纸）。</summary>
+    public string RotationScope { get; set; } = "favorites";
 
     /// <summary>自动轮换是否正在进行中（用于设置页开关状态同步）。</summary>
     public bool IsRotating => _rotationTimer != null;
+
+    /// <summary>
+    /// 按需下载委托（由 MainWindow 注入 OnlineWallpaperService.EnsureDownloadedAsync）。
+    /// 轮换到未下载的在线壁纸时用它把完整文件取到本地；为 null 时跳过未下载项。
+    /// </summary>
+    public Func<WallpaperItem, Task<bool>>? DownloadAsync { get; set; }
+
+    private bool _rotationBusy;
 
     public WallpaperManager(WallpaperLibrary library, AppConfig config)
     {
@@ -263,45 +268,104 @@ public class WallpaperManager : IDisposable
 
     /// <summary>
     /// 切换到轮换范围内的下一张壁纸（按设置页配置的一级/二级范围过滤）。
-    /// 范围内没有可用壁纸时不做任何切换。
+    /// 范围内的在线壁纸即使尚未下载也会参与——轮到时按需下载；下载失败的项自动跳过。
+    /// 用 _rotationBusy 防止下载期间定时器再次触发造成重叠。
     /// </summary>
     public void Next()
     {
-        var items = GetRotationItems();
-        if (items.Count == 0)
+        if (_rotationBusy)
             return;
-
-        WallpaperItem next;
-        if (_current == null)
-        {
-            next = items[0];
-        }
-        else
-        {
-            var index = items.FindIndex(x =>
-                string.Equals(x.Path, _current.Path, StringComparison.OrdinalIgnoreCase));
-            next = index < 0 ? items[0] : items[(index + 1) % items.Count];
-        }
-
-        Apply(next);
+        _ = NextCoreAsync();
     }
 
-    /// <summary>按轮换范围（一级分类 + 二级分类）过滤可用壁纸。</summary>
+    private async Task NextCoreAsync()
+    {
+        _rotationBusy = true;
+        try
+        {
+            var items = GetRotationItems();
+            if (items.Count == 0)
+                return;
+
+            WallpaperItem? next = null;
+            int start;
+            if (_current == null)
+            {
+                start = 0;
+            }
+            else
+            {
+                var index = items.FindIndex(x =>
+                    string.Equals(RotationKey(x), RotationKey(_current), StringComparison.OrdinalIgnoreCase));
+                start = index < 0 ? 0 : index + 1;
+            }
+
+            // 从起始项开始尝试，最多绕一圈；未下载项先下载，失败则继续找下一张可用项。
+            for (var offset = 0; offset < items.Count; offset++)
+            {
+                var candidate = items[(start + offset) % items.Count];
+                if (await EnsureRotatableAsync(candidate))
+                {
+                    next = candidate;
+                    break;
+                }
+            }
+
+            if (next != null)
+                Apply(next);
+        }
+        catch (Exception ex)
+        {
+            DynamicWallpaper.Logging.ErrorLogger.Log(ex, "自动轮换下一张");
+        }
+        finally
+        {
+            _rotationBusy = false;
+        }
+    }
+
+    /// <summary>确保该项可作为壁纸应用：在线未下载项按需下载，成功返回 true。</summary>
+    private async Task<bool> EnsureRotatableAsync(WallpaperItem item)
+    {
+        if (!string.IsNullOrWhiteSpace(item.Path) && File.Exists(item.Path))
+            return true;
+        if (DownloadAsync == null)
+            return false;
+        try
+        {
+            return await DownloadAsync(item);
+        }
+        catch (Exception ex)
+        {
+            DynamicWallpaper.Logging.ErrorLogger.Log(ex, "轮换壁纸按需下载");
+            return false;
+        }
+    }
+
+    /// <summary>轮换项的稳定身份：在线壁纸用来源 URL（未下载时 Path 为空），否则用本地路径。</summary>
+    private static string RotationKey(WallpaperItem item)
+        => item.IsOnline && !string.IsNullOrWhiteSpace(item.SourceUrl)
+            ? item.SourceUrl!
+            : item.Path;
+
+    /// <summary>
+    /// 按轮换范围（一级分类 + 二级分类）过滤可用壁纸。
+    /// 在线壁纸不再因"尚未下载（Path 为空）"被排除——收藏的在线壁纸大多只浏览/加星未下载，
+    /// 它们应同样进入轮换池，由 Next 轮到时按需下载。本地壁纸仍要求文件存在。
+    /// </summary>
     private List<WallpaperItem> GetRotationItems()
     {
-        IEnumerable<WallpaperItem> query = _library.Items.Where(i => File.Exists(i.Path));
+        IEnumerable<WallpaperItem> query = _library.Items.Where(i =>
+            i.IsOnline
+                ? !string.IsNullOrWhiteSpace(i.SourceUrl)
+                : !string.IsNullOrWhiteSpace(i.Path) && File.Exists(i.Path));
 
         query = RotationScope switch
         {
-            "dynamic" => query.Where(i => i.IsOnline && i.Type == WallpaperType.Video),
-            "static" => query.Where(i => i.IsOnline && i.Type == WallpaperType.Image),
             "favorites" => query.Where(i => i.IsFavorite),
             "uploads" => query.Where(i => !i.IsOnline),
             _ => query
         };
-
-        if (RotationScope is "dynamic" or "static" && !string.IsNullOrWhiteSpace(RotationCategory))
-            query = query.Where(i => i.Category == RotationCategory);
 
         return query.ToList();
     }

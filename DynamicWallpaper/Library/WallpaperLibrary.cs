@@ -66,6 +66,9 @@ namespace DynamicWallpaper.Library;
         _items.Clear();
         EnsureLibraryFolder();
 
+        // 去重键集合：用 HashSet 替代逐项线性扫描（在线缓存可达上千条，O(n²) 会在首次加载时卡顿）
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         // 用户导入的「我的壁纸」：只保留文件仍存在的条目（存储地址变更/文件被删时自然隐藏）
         foreach (var upload in _uploads)
         {
@@ -73,7 +76,7 @@ namespace DynamicWallpaper.Library;
                 continue;
             if (!File.Exists(upload.Path))
                 continue;
-            if (_items.Any(x => string.Equals(x.Path, upload.Path, StringComparison.OrdinalIgnoreCase)))
+            if (!seen.Add(upload.Path))
                 continue;
 
             var item = new WallpaperItem
@@ -102,9 +105,10 @@ namespace DynamicWallpaper.Library;
             {
                 if (external == null || !external.IsOnline)
                     continue;
-                if (string.IsNullOrWhiteSpace(KeyOf(external)))
+                var externalKey = KeyOf(external);
+                if (string.IsNullOrWhiteSpace(externalKey))
                     continue;
-                if (_items.Any(x => string.Equals(KeyOf(x), KeyOf(external), StringComparison.OrdinalIgnoreCase)))
+                if (!seen.Add(externalKey))
                     continue;
 
                 var merged = new WallpaperItem

@@ -23,22 +23,15 @@ public class WallpaperItemViewModel : INotifyPropertyChanged
         Item = item;
         _isFavorite = item.IsFavorite;
 
-        // 在线壁纸：优先用 CDN 缩略图（远程未下载的条目也能展示），本地无缓存时后台异步下载
+        // 缩略图异步加载：文件下载 / 视频首帧提取放后台，图片解码回 UI 线程。
+        // 注意：BitmapImage 用 UriSource 在后台线程(MTA)解码会得到空白图，必须在 UI 线程 DecodeFile。
         if (item.IsOnline && !string.IsNullOrWhiteSpace(item.ThumbnailUrl))
         {
-            var cached = RemoteThumbCache.TryGet(item.ThumbnailUrl);
-            if (cached != null)
-            {
-                _thumbnail = DecodeFile(cached);
-            }
-            else
-            {
-                _ = LoadRemoteThumbnailAsync(item.ThumbnailUrl);
-            }
+            _ = LoadRemoteThumbnailAsync(item.ThumbnailUrl);
         }
         else
         {
-            _thumbnail = LoadLocalThumbnail(config, item);
+            _ = LoadLocalThumbnailAsync(config, item);
         }
     }
 
@@ -98,11 +91,27 @@ public class WallpaperItemViewModel : INotifyPropertyChanged
         Item.IsFavorite = IsFavorite; // 回写来源项（在线页缓存条目），刷新后星标状态保持
     }
 
-    /// <summary>后台下载远程缩略图（CDN 小图）并解码展示；失败时保持占位样式。</summary>
+    /// <summary>后台下载远程缩略图（CDN 小图），回 UI 线程解码展示；失败时保持占位样式。</summary>
     private async Task LoadRemoteThumbnailAsync(string url)
     {
-        var file = await RemoteThumbCache.EnsureAsync(url).ConfigureAwait(true);
+        var file = RemoteThumbCache.TryGet(url) ?? await RemoteThumbCache.EnsureAsync(url).ConfigureAwait(true);
         if (file == null)
+            return;
+
+        // 下载在后台，解码回 UI 线程：BitmapImage 用 UriSource 在后台线程(MTA)解码会得到空白图。
+        var bitmap = DecodeFile(file);
+        if (bitmap == null)
+            return;
+
+        _thumbnail = bitmap;
+        Raise(nameof(Thumbnail));
+    }
+
+    /// <summary>本地壁纸缩略图：视频首帧提取放后台，回 UI 线程解码；失败时保持占位样式。</summary>
+    private async Task LoadLocalThumbnailAsync(AppConfig config, WallpaperItem item)
+    {
+        var file = await Task.Run(() => GetLocalThumbnailFile(config, item)).ConfigureAwait(true);
+        if (string.IsNullOrEmpty(file) || !File.Exists(file))
             return;
 
         var bitmap = DecodeFile(file);
@@ -113,19 +122,14 @@ public class WallpaperItemViewModel : INotifyPropertyChanged
         Raise(nameof(Thumbnail));
     }
 
-    /// <summary>本地壁纸缩略图：优先缓存文件，视频提取首帧；解码宽度限制在 320px 控制内存。</summary>
-    private static ImageSource? LoadLocalThumbnail(AppConfig config, WallpaperItem item)
+    /// <summary>本地缩略图文件路径：优先缓存，视频提取首帧（后台执行）。</summary>
+    private static string? GetLocalThumbnailFile(AppConfig config, WallpaperItem item)
     {
         try
         {
-            var file = item.Type == WallpaperType.Video
+            return item.Type == WallpaperType.Video
                 ? ThumbnailCache.EnsureVideoThumbnailFile(config, item.Path, 320, 240)
                 : ThumbnailCache.TryGetThumbnail(config, item.Path, out var cached) ? cached : item.Path;
-
-            if (string.IsNullOrEmpty(file) || !File.Exists(file))
-                return null;
-
-            return DecodeFile(file);
         }
         catch
         {
