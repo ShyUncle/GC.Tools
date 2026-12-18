@@ -1,4 +1,5 @@
-﻿using System.IO;
+﻿using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
@@ -541,6 +542,44 @@ public partial class WallpaperForm : Window
 
     /// <summary>原生窗口句柄（供显示桌面时排除本窗口，避免壁纸窗口被误最小化）。</summary>
     public IntPtr Handle => _hwnd;
+
+    /// <summary>
+    /// 窗口是否已关闭或原生句柄已被系统回收；此时 WPF 不允许再 Show()，必须重建实例。
+    /// </summary>
+    public bool IsClosed => _isClosed || (_hwnd != IntPtr.Zero && !IsWindow(_hwnd));
+
+    /// <summary>
+    /// WebView2 内核是否存活。Chromium 进程被系统回收或被手动结束后，WPF 窗口与控件仍在、
+    /// CoreWebView2 对象也可能还在，但渲染进程已死，导航会静默失败。通过浏览器进程 PID
+    /// 精确判断内核是否已失效——这是「视频壁纸明明在播却突然黑屏/无法切换」的根因检测点。
+    /// 尚未初始化过（_initStarted=false）视为健康，交由正常初始化流程处理。
+    /// </summary>
+    public bool IsWebViewAlive
+    {
+        get
+        {
+            if (_isClosed)
+                return false;
+            if (!_initStarted)
+                return true; // 从未初始化：正常待初始化状态
+            try
+            {
+                var core = _webView.CoreWebView2;
+                if (core == null)
+                    return false;
+                var pid = core.BrowserProcessId;
+                if (pid == 0)
+                    return false;
+                using var proc = Process.GetProcessById((int)pid);
+                return !proc.HasExited;
+            }
+            catch
+            {
+                // 进程不存在（ArgumentException）或访问失败，均视为内核已死
+                return false;
+            }
+        }
+    }
 
     public void DetachFromDesktop()
     {

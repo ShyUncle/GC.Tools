@@ -15,7 +15,8 @@ public class WallpaperManager : IDisposable
 {
     private readonly WallpaperLibrary _library;
     private readonly AppConfig _config;
-    private readonly WallpaperForm _wallpaperForm;
+    // 非 readonly：WebView2 进程/壁纸窗口被系统回收后需要重建实例。
+    private WallpaperForm _wallpaperForm;
     private Timer? _rotationTimer;
     private WallpaperItem? _current;
     private bool _windowShown;
@@ -239,9 +240,39 @@ public class WallpaperManager : IDisposable
             StartRotation();
     }
 
+    /// <summary>
+    /// 确保壁纸窗口及其 WebView2 内核可用。两种失效情形都要重建实例：
+    /// 1) 窗口被关闭/句柄失效——WPF 不允许对已关闭窗口 Show()；
+    /// 2) Chromium 内核进程被系统回收或手动结束——窗口还在、CoreWebView2 对象也还在，
+    ///    但浏览器进程已死，导航静默失败，且 _initStarted/_webReady 无法从外部复位，
+    ///    只能重建整个窗口获得全新的 WebView2。
+    /// </summary>
+    private void EnsureWallpaperFormAvailable()
+    {
+        if (_wallpaperForm != null && !_wallpaperForm.IsClosed && _wallpaperForm.IsWebViewAlive)
+            return;
+
+        var reason = _wallpaperForm?.IsClosed == true ? "窗口已关闭" : "WebView2 内核进程已失效";
+
+        // 旧窗口若仍在显示（仅内核死了、窗口本身没关），必须先关闭释放，
+        // 否则新旧两个壁纸窗口会同时挂在桌面上。
+        if (_wallpaperForm != null && !_wallpaperForm.IsClosed)
+        {
+            try { _wallpaperForm.Close(); }
+            catch (Exception ex) { DynamicWallpaper.Logging.ErrorLogger.Log(ex, "关闭失效壁纸窗口"); }
+        }
+
+        _wallpaperForm = new WallpaperForm();
+        _windowShown = false;
+        DynamicWallpaper.Logging.ErrorLogger.Log($"壁纸窗口已回收（{reason}），已重建新实例");
+    }
+
     /// <summary>确保壁纸窗口已显示并嵌入桌面；图片壁纸不需要窗口。</summary>
     private void EnsureWindowShown()
     {
+        // 每次显示前先确认窗口实例有效（视频壁纸路径都会经过这里）。
+        EnsureWallpaperFormAvailable();
+
         if (_windowShown)
         {
             if (!_wallpaperForm.IsVisible)
